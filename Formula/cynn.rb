@@ -6,8 +6,8 @@ class Cynn < Formula
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/NayanSrivastav/cynn/releases/download/v0.2.3/cynn-v0.2.3-aarch64-apple-darwin.tar.gz"
-      sha256 "d04bbd3bcb8a21dc0b7bbac040e7ec3ac08640b98cc36a40878e397bd46d21f4"
+      url "https://github.com/NayanSrivastav/cynn/releases/download/v0.2.4/cynn-v0.2.4-aarch64-apple-darwin.tar.gz"
+      sha256 "597dc10f27ba34234c478c4ae5734ac524056515cde9750f8fc8a7df355b68b6"
 
       def install
         bin.install "git-cynn" if File.exist?("git-cynn")
@@ -15,8 +15,8 @@ class Cynn < Formula
         bin.install_symlink bin/"cynn" => "git-cynn" unless File.exist?(bin/"git-cynn")
       end
     else
-      url "https://github.com/NayanSrivastav/cynn/archive/refs/tags/v0.2.3.tar.gz"
-      sha256 "c288f28a85d02de05a1b18d1e4860c993981c462b7835ba4285c2f927f357560"
+      url "https://github.com/NayanSrivastav/cynn/archive/refs/tags/v0.2.4.tar.gz"
+      sha256 "e0ebd2441e2342723cba98dc3411ac7971f213984d24b725fbd49ddd1799343c"
       depends_on "rust" => :build
 
       def install
@@ -26,8 +26,8 @@ class Cynn < Formula
   end
 
   on_linux do
-    url "https://github.com/NayanSrivastav/cynn/archive/refs/tags/v0.2.3.tar.gz"
-    sha256 "c288f28a85d02de05a1b18d1e4860c993981c462b7835ba4285c2f927f357560"
+    url "https://github.com/NayanSrivastav/cynn/archive/refs/tags/v0.2.4.tar.gz"
+    sha256 "e0ebd2441e2342723cba98dc3411ac7971f213984d24b725fbd49ddd1799343c"
     depends_on "rust" => :build
 
     def install
