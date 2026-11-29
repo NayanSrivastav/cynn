@@ -368,7 +368,24 @@ Add to `cline_mcp_settings.json`:
 
 ---
 
-### 2. Real-World Agent Interaction Examples
+### 2. Antigravity & Agent Skill (`.agents/skills/cynn/SKILL.md`)
+
+`cynn` provides a pre-packaged skill for agentic IDEs (Antigravity, Cursor, Claude Code) located at `.agents/skills/cynn/SKILL.md` (or `skills/cynn/SKILL.md`).
+
+#### Why Use the Skill?
+- **95%+ Token Reduction**: Instead of burning 5,000–30,000+ tokens running raw `git log -p` or full `git blame` across whole files, the skill guides the agent to query pin-point ranges with `cynn <target> --json` returning compact ~150–250 token payloads.
+- **Zero-Clone Remote Queries**: Instructs agents to query web URLs directly (`cynn https://github.com/...#L42 --json`) without cloning the repository.
+- **Progressive Disclosure**: Keeps system prompts lightweight; the agent only activates the skill instructions when code provenance or legacy audit questions arise.
+
+To install the skill in your project:
+```bash
+mkdir -p .agents/skills/cynn
+curl -sL https://raw.githubusercontent.com/NayanSrivastav/cynn/main/skills/cynn/SKILL.md -o .agents/skills/cynn/SKILL.md
+```
+
+---
+
+### 3. Real-World Agent Interaction Examples
 
 #### Example 1: The Pre-Refactoring Safety Check
 > **Human Prompt to Agent:**  
