@@ -1,13 +1,13 @@
 class Cynn < Formula
   desc "Codebase archaeology CLI & agent forensic primitive. Don't just blame it, trace its cynn."
   homepage "https://nayansrivastav.github.io/cynn/"
-  version "0.2.6"
+  version "0.2.7"
   license "MIT"
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/NayanSrivastav/cynn/releases/download/v0.2.6/cynn-v0.2.6-aarch64-apple-darwin.tar.gz"
-      sha256 "42ef4fbbe693f659e493eed9f4b66e6322212867f8d74f7ef8eae73ef5376d6f"
+      url "https://github.com/NayanSrivastav/cynn/releases/download/v0.2.7/cynn-v0.2.7-aarch64-apple-darwin.tar.gz"
+      sha256 "05c7453133d841ba54037c191d7f0958e539af3b6c8a5d3991f015e0f05cf8c2"
 
       def install
         bin.install "git-cynn" if File.exist?("git-cynn")
@@ -15,8 +15,8 @@ class Cynn < Formula
         bin.install_symlink bin/"cynn" => "git-cynn" unless File.exist?(bin/"git-cynn")
       end
     else
-      url "https://github.com/NayanSrivastav/cynn/archive/refs/tags/v0.2.6.tar.gz"
-      sha256 "b155d8494c0413d2103998ec9765ca06a69385d5efee707c9f997dce9a021786"
+      url "https://github.com/NayanSrivastav/cynn/archive/refs/tags/v0.2.7.tar.gz"
+      sha256 "be81321234a9291ad364e9066b53d3641dfde2547c9e8805efdcbcace4af56bf"
       depends_on "rust" => :build
 
       def install
@@ -26,8 +26,8 @@ class Cynn < Formula
   end
 
   on_linux do
-    url "https://github.com/NayanSrivastav/cynn/archive/refs/tags/v0.2.6.tar.gz"
-    sha256 "b155d8494c0413d2103998ec9765ca06a69385d5efee707c9f997dce9a021786"
+    url "https://github.com/NayanSrivastav/cynn/archive/refs/tags/v0.2.7.tar.gz"
+    sha256 "be81321234a9291ad364e9066b53d3641dfde2547c9e8805efdcbcace4af56bf"
     depends_on "rust" => :build
 
     def install
