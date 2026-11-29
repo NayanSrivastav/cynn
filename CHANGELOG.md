@@ -15,6 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.2.6] - 2026-11-29
+
+### Added
+- **Remote-Only Repository Archaeology**: Direct analysis and codebase audits on remote Git repositories without requiring prior manual cloning. Supports direct web URLs (e.g. `cynn https://github.com/apache/groovy/blob/master/src/main/java/ASTNode.java#L42`), `-C / --repo <url>`, and `cynn audit <url>`. Automatically provisions high-speed, blobless caches (`--filter=blob:none`) in `~/.cache/cynn/remotes/` with deterministic hashing.
+- **Interactive Runtime Authentication Setup Wizard**: Helpful, guided setup wizard in the terminal when unauthenticated `gh`/`glab` CLI or missing tokens are detected. Explains the detected platform, presents exact login commands (`gh auth login`, `glab auth login`), offers session token entry, or 1-key Enter press fallback to 100% offline Git trailer mode. Guarantees non-blocking, instant offline fallback for MCP, CI, pipes, and `--json`.
+
+---
+
 ## [0.2.5] - 2026-11-29
 
 ### Added

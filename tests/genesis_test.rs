@@ -2028,3 +2028,87 @@ fn test_offline_trailers_all_platforms_and_generic_git() {
     assert_eq!(report.dormant_count, 0);
     assert_eq!(report.unrecorded_intent_count, 0);
 }
+
+#[test]
+fn test_remote_only_repository_cloning_and_audit() {
+    use assert_cmd::Command as AssertCmd;
+
+    let origin_dir = tempdir().expect("Failed to create origin tempdir");
+    let origin_path = origin_dir.path();
+
+    let run_origin = |args: &[&str]| {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(origin_path)
+            .status()
+            .expect("Failed to run git command");
+        assert!(status.success(), "Git command failed: {args:?}");
+    };
+
+    run_origin(&["init", "-b", "main"]);
+    run_origin(&["config", "user.name", "Remote Author"]);
+    run_origin(&["config", "user.email", "remote@example.com"]);
+
+    let lib_path = origin_path.join("remote_lib.rs");
+    fs::write(
+        &lib_path,
+        "pub fn connect_remote() -> bool {\n    true\n}\n",
+    )
+    .unwrap();
+    run_origin(&["add", "remote_lib.rs"]);
+    run_origin(&[
+        "commit",
+        "-m",
+        "feat(remote): introduce remote parser (#100)\n\nDetailed rationale for remote parsing.",
+    ]);
+
+    // Use a fresh isolated cache dir
+    let cache_dir = tempdir().expect("Failed to create cache tempdir");
+    std::env::set_var("CYNN_CACHE_DIR", cache_dir.path());
+
+    let remote_url = format!("file://{}", origin_path.display());
+
+    // 1. Verify GitRepo::discover_or_clone
+    let repo = GitRepo::discover_or_clone(std::path::Path::new(&remote_url), None)
+        .expect("Failed to clone remote repo");
+    assert!(repo.root.exists());
+    assert!(cynn::git::is_valid_git_repo(&repo.root));
+
+    // 2. Verify GenesisAnalyzer on cloned repository
+    let analyzer = GenesisAnalyzer::new(&repo);
+    let target = Target {
+        path: "remote_lib.rs".into(),
+        start_line: Some(1),
+        end_line: Some(1),
+        function_name: None,
+    };
+    let dossier = analyzer.analyze(&target).expect("Analysis failed");
+    assert_eq!(dossier.pr_reference.as_deref(), Some("#100"));
+    assert!(dossier.genesis_commit.is_some());
+    assert!(dossier
+        .genesis_commit
+        .as_ref()
+        .unwrap()
+        .subject
+        .contains("feat(remote)"));
+
+    // 3. Verify audit on cloned remote repository
+    let report = cynn::audit::run_audit(&repo, std::path::Path::new("."), 24, None, &[])
+        .expect("Audit failed on remote repo");
+    assert_eq!(report.scanned_files, 1);
+
+    // 4. Verify CLI execution against remote repo with --repo
+    let mut cmd = AssertCmd::cargo_bin("cynn").expect("Failed to find cynn binary");
+    cmd.env("CYNN_CACHE_DIR", cache_dir.path())
+        .args(["--repo", &remote_url, "remote_lib.rs:1", "--json"])
+        .assert()
+        .success();
+
+    // 5. Verify CLI audit against remote repo URL
+    let mut audit_cmd = AssertCmd::cargo_bin("cynn").expect("Failed to find cynn binary");
+    audit_cmd
+        .env("CYNN_CACHE_DIR", cache_dir.path())
+        .args(["audit", "--repo", &remote_url, "--json"])
+        .assert()
+        .success();
+}

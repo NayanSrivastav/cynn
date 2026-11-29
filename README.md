@@ -199,13 +199,22 @@ cynn src/billing/stripe_webhook.ts:88 --ignore-rev <sha> --ignore-revs-file .git
 # Export clean Markdown or machine-readable JSON for agents
 cynn src/billing/stripe_webhook.ts:88 --md
 cynn src/billing/stripe_webhook.ts:88 --json
+
+# Analyze remote repository directly via GitHub/GitLab web URL (auto-cloned into cache)
+cynn https://github.com/apache/groovy/blob/master/src/main/java/org/codehaus/groovy/ast/ASTNode.java#L42
+
+# Analyze remote repository with -C / --repo
+cynn --repo https://github.com/apache/groovy src/main/java/org/codehaus/groovy/ast/ASTNode.java:42
 ```
 
 #### Codebase Archaeology Audit
 Audit entire folders or modules for dormant legacy code, missing rationale, and risk hot spots:
 ```bash
-# Audit a module or directory
+# Audit a local module or directory
 cynn audit application/src/main/java
+
+# Audit a remote repository directly
+cynn audit https://github.com/apache/groovy
 
 # Set custom dormancy threshold (default: 24 months) and output structured JSON
 cynn audit . --min-dormant-months 12 --json
@@ -235,7 +244,18 @@ When querying a multi-line range, different lines frequently originate from diff
    Lines 86-90: 904ab12 by Marcus Vance (1 year ago) — "add exponential backoff"
 ```
 
-### 3. Multi-Platform Remote Support (GitHub, GitLab, Bitbucket & Generic Git)
+### 3. Remote-Only Repository Archaeology
+Analyze repositories you haven't cloned locally. Pass a GitHub/GitLab blob URL (`https://github.com/owner/repo/blob/main/file.rs#L42`), a remote repo with `--repo <url>`, or audit a remote repo with `cynn audit <url>`. `cynn` automatically provisions a high-speed, blobless cache in `~/.cache/cynn/remotes/` and executes archaeology seamlessly.
+
+### 4. Interactive Runtime Authentication Setup Wizard
+When neither CLI credentials (`gh`, `glab`) nor environment variables are found in an interactive terminal, `cynn` presents a helpful setup wizard:
+* Explaining which platform and repository was detected.
+* Displaying exact commands to authenticate (`gh auth login`, `glab auth login`).
+* Prompting for an optional Personal Access Token (PAT) for the current session.
+* Allowing a 1-key Enter press to proceed 100% offline using local Git commit trailers.
+* **Non-Interactive Guarantee:** Non-interactive environments (MCP stdio, CI pipelines, redirected pipes, `--json`) automatically and silently fall back to offline trailers without blocking.
+
+### 5. Multi-Platform Remote Support (GitHub, GitLab, Bitbucket & Generic Git)
 Code commits record *what* changed; code review platforms record *why*. `cynn` inspects your repository's remote origin and enriches the historical dossier using the appropriate platform provider:
 * **GitHub (`github.com`)**: Discovers merged, closed, and active PRs associated with historical commits via `gh pr list --state all` or REST API. Surfaces PR descriptions, conversation comments, inline code review thread comments, and linked issues.
 * **GitLab (`gitlab.com` & Self-Hosted)**: Mines GitLab Merge Requests via `glab mr list` or REST API and resolves standard GitLab commit trailers (`See merge request !123`).

@@ -98,9 +98,14 @@ pub enum Commands {
     Mcp,
 }
 
+#[allow(clippy::too_many_lines)]
 pub fn run_cli() -> anyhow::Result<()> {
     let args = Cli::parse();
     let use_no_color = args.no_color || std::env::var("NO_COLOR").is_ok();
+
+    if args.json {
+        crate::enrich::provider::disable_interactive_prompt();
+    }
 
     // 1. Handle MCP mode via flag --mcp or subcommand 'cynn mcp'
     if args.mcp || matches!(args.command, Some(Commands::Mcp)) {
@@ -115,11 +120,50 @@ pub fn run_cli() -> anyhow::Result<()> {
         min_dormant_months,
     }) = args.command
     {
-        let repo_path = args.repo.as_deref().unwrap_or(Path::new("."));
-        let repo = GitRepo::discover(repo_path).map_err(|e| anyhow::anyhow!("{e}"))?;
+        if json {
+            crate::enrich::provider::disable_interactive_prompt();
+        }
+
+        let path_str = path.to_string_lossy();
+        let repo_arg_str = args.repo.as_ref().map(|p| p.to_string_lossy().to_string());
+
+        let (repo_str, audit_rel_path, git_ref) = if let Some(ref r) = repo_arg_str {
+            if crate::git::is_remote_repo_url(r) {
+                (r.clone(), path, None)
+            } else if crate::git::is_remote_repo_url(&path_str) {
+                let remote_target = Target::parse_remote_url(&path_str);
+                let (r_url, r_path, r_ref) = if let Some(rt) = remote_target {
+                    let sub = rt
+                        .file_path
+                        .unwrap_or_else(|| std::path::PathBuf::from("."));
+                    (rt.repo_url, sub, rt.git_ref)
+                } else {
+                    (path_str.to_string(), std::path::PathBuf::from("."), None)
+                };
+                (r_url, r_path, r_ref)
+            } else {
+                (r.clone(), path, None)
+            }
+        } else if crate::git::is_remote_repo_url(&path_str) {
+            let remote_target = Target::parse_remote_url(&path_str);
+            let (r_url, r_path, r_ref) = if let Some(rt) = remote_target {
+                let sub = rt
+                    .file_path
+                    .unwrap_or_else(|| std::path::PathBuf::from("."));
+                (rt.repo_url, sub, rt.git_ref)
+            } else {
+                (path_str.to_string(), std::path::PathBuf::from("."), None)
+            };
+            (r_url, r_path, r_ref)
+        } else {
+            (".".to_string(), path, None)
+        };
+
+        let repo = GitRepo::discover_or_clone(Path::new(&repo_str), git_ref.as_deref())
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
         let report = run_audit(
             &repo,
-            &path,
+            &audit_rel_path,
             min_dormant_months,
             args.ignore_revs_file.as_deref(),
             &args.ignore_rev,
@@ -147,12 +191,42 @@ pub fn run_cli() -> anyhow::Result<()> {
         std::process::exit(1);
     };
 
-    let target: Target = target_str
-        .parse()
-        .map_err(|e| anyhow::anyhow!("Invalid target '{e}'"))?;
+    let parsed_remote = Target::parse_remote_url(&target_str);
+    let (repo_str, target, git_ref) = if let Some(rt) = parsed_remote {
+        let r_url = args
+            .repo
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or(rt.repo_url);
+        let Some(file_path) = rt.file_path else {
+            eprintln!(
+                "Error: Target specifies remote repository '{r_url}' without a file path.\n\
+                 To audit this repository, run: cynn audit {r_url}\n\
+                 Or specify a target file: cynn {r_url}/blob/main/path/to/file.ext#L1"
+            );
+            std::process::exit(1);
+        };
+        let t = Target {
+            path: file_path,
+            start_line: rt.start_line,
+            end_line: rt.end_line,
+            function_name: rt.function_name,
+        };
+        (r_url, t, rt.git_ref)
+    } else {
+        let repo_arg = args
+            .repo
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| ".".to_string());
+        let t: Target = target_str
+            .parse()
+            .map_err(|e| anyhow::anyhow!("Invalid target '{e}'"))?;
+        (repo_arg, t, None)
+    };
 
-    let repo_path = args.repo.as_deref().unwrap_or(Path::new("."));
-    let repo = GitRepo::discover(repo_path).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let repo = GitRepo::discover_or_clone(Path::new(&repo_str), git_ref.as_deref())
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     let analyzer = GenesisAnalyzer::new(&repo);
     let dossier = analyzer

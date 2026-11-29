@@ -92,13 +92,179 @@ static IGNORE_ARGS_CACHE: std::sync::Mutex<
     Option<std::collections::HashMap<IgnoreCacheKey, PreparedIgnoreArgs>>,
 > = std::sync::Mutex::new(None);
 
+/// Check if a string represents a remote Git repository URL
+pub fn is_remote_repo_url(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed.starts_with("https://")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("git@")
+        || trimmed.starts_with("ssh://")
+        || trimmed.starts_with("git://")
+        || trimmed.starts_with("file://")
+}
+
+/// Determine the root cache directory for remote clones
+pub fn get_remotes_cache_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("CYNN_CACHE_DIR") {
+        return PathBuf::from(dir).join("remotes");
+    }
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        return PathBuf::from(xdg).join("cynn").join("remotes");
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        return home.join(".cache").join("cynn").join("remotes");
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+        return profile.join(".cache").join("cynn").join("remotes");
+    }
+    std::env::temp_dir().join("cynn").join("remotes")
+}
+
+/// Compute a deterministic, collision-safe cache directory path for a remote repository URL
+pub fn cache_dir_for_remote_url(cache_dir: &Path, url: &str) -> PathBuf {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let trimmed = url.trim().trim_end_matches(".git");
+    let parts: Vec<&str> = trimmed
+        .split(['/', ':', '@'])
+        .filter(|s| {
+            !s.is_empty()
+                && *s != "https"
+                && *s != "http"
+                && *s != "ssh"
+                && *s != "git"
+                && !s.contains('.')
+        })
+        .collect();
+
+    let prefix = if parts.len() >= 2 {
+        format!("{}-{}", parts[parts.len() - 2], parts[parts.len() - 1])
+    } else if let Some(last) = parts.last() {
+        (*last).to_string()
+    } else {
+        "repo".to_string()
+    };
+
+    let mut hasher = DefaultHasher::new();
+    trimmed.to_lowercase().hash(&mut hasher);
+    let hash = format!("{:012x}", hasher.finish());
+
+    cache_dir.join(format!("{prefix}-{hash}"))
+}
+
+/// Check if a directory is a valid Git repository with a functional worktree
+pub fn is_valid_git_repo(path: &Path) -> bool {
+    if !path.is_dir() {
+        return false;
+    }
+    Command::new("git")
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .current_dir(path)
+        .output()
+        .is_ok_and(|out| {
+            out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true"
+        })
+}
+
+/// Check out a branch, tag, or commit in the repository directory
+fn checkout_ref(repo_dir: &Path, git_ref: &str) {
+    let trimmed = git_ref.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let _ = Command::new("git")
+        .args(["checkout", trimmed])
+        .current_dir(repo_dir)
+        .output();
+}
+
+/// Clone a remote repository into cache or open it if already cached
+pub fn clone_or_open_remote(url: &str, git_ref: Option<&str>) -> Result<PathBuf, String> {
+    let cache_dir = get_remotes_cache_dir();
+    let dest_dir = cache_dir_for_remote_url(&cache_dir, url);
+
+    if is_valid_git_repo(&dest_dir) {
+        if let Some(r) = git_ref {
+            checkout_ref(&dest_dir, r);
+        }
+        return Ok(dest_dir);
+    }
+
+    if dest_dir.exists() {
+        let _ = std::fs::remove_dir_all(&dest_dir);
+    }
+
+    std::fs::create_dir_all(&cache_dir).map_err(|e| {
+        format!(
+            "Failed to create cache directory '{}': {e}",
+            cache_dir.display()
+        )
+    })?;
+
+    if !crate::enrich::provider::is_non_interactive() {
+        eprintln!("Cloning remote repository '{url}' into cache...");
+    }
+
+    // Attempt fast blobless clone first (--filter=blob:none)
+    let filter_status = Command::new("git")
+        .args(["clone", "--filter=blob:none", url])
+        .arg(&dest_dir)
+        .status();
+
+    let cloned = match filter_status {
+        Ok(s) if s.success() && is_valid_git_repo(&dest_dir) => true,
+        _ => {
+            if dest_dir.exists() {
+                let _ = std::fs::remove_dir_all(&dest_dir);
+            }
+            // Fall back to standard full clone
+            let fallback_status = Command::new("git")
+                .args(["clone", url])
+                .arg(&dest_dir)
+                .status();
+            match fallback_status {
+                Ok(s) if s.success() && is_valid_git_repo(&dest_dir) => true,
+                Ok(s) => return Err(format!("git clone failed with exit status {s}")),
+                Err(e) => return Err(format!("Failed to execute git clone: {e}")),
+            }
+        }
+    };
+
+    if !cloned {
+        return Err(format!("Failed to clone remote repository '{url}'"));
+    }
+
+    if let Some(r) = git_ref {
+        checkout_ref(&dest_dir, r);
+    }
+
+    Ok(dest_dir)
+}
+
 pub struct GitRepo {
     pub root: PathBuf,
 }
 
 impl GitRepo {
+    /// Discover local Git repository or clone remote repository URL into cache
+    pub fn discover_or_clone(path_or_url: &Path, git_ref: Option<&str>) -> Result<Self, String> {
+        let s = path_or_url.to_string_lossy();
+        if is_remote_repo_url(&s) {
+            let root = clone_or_open_remote(&s, git_ref)?;
+            return Ok(Self { root });
+        }
+        Self::discover(path_or_url)
+    }
+
     /// Discover the git repository root containing the given path
     pub fn discover(start_path: &Path) -> Result<Self, String> {
+        let s = start_path.to_string_lossy();
+        if is_remote_repo_url(&s) {
+            let root = clone_or_open_remote(&s, None)?;
+            return Ok(Self { root });
+        }
+
         let output = Command::new("git")
             .arg("rev-parse")
             .arg("--show-toplevel")
@@ -870,5 +1036,41 @@ mod tests {
         let ssh = GitRepo::parse_remote_url("git@bitbucket.org:fargo3d/public.git").unwrap();
         assert_eq!(ssh.platform, PlatformKind::Bitbucket);
         assert_eq!(ssh.owner_repo, "fargo3d/public");
+    }
+
+    #[test]
+    fn test_is_remote_repo_url() {
+        assert!(is_remote_repo_url("https://github.com/apache/groovy.git"));
+        assert!(is_remote_repo_url("http://gitlab.com/group/project"));
+        assert!(is_remote_repo_url("git@github.com:owner/repo.git"));
+        assert!(is_remote_repo_url("ssh://git@host.com/repo.git"));
+        assert!(is_remote_repo_url("git://host.com/repo.git"));
+
+        assert!(!is_remote_repo_url("."));
+        assert!(!is_remote_repo_url("./src/main.rs"));
+        assert!(!is_remote_repo_url("/path/to/repo"));
+        assert!(!is_remote_repo_url("C:\\path\\to\\repo"));
+    }
+
+    #[test]
+    fn test_cache_dir_for_remote_url() {
+        let base = PathBuf::from("/tmp/cache");
+        let path1 = cache_dir_for_remote_url(&base, "https://github.com/apache/groovy.git");
+        let path2 = cache_dir_for_remote_url(&base, "https://github.com/apache/groovy");
+        let path3 = cache_dir_for_remote_url(&base, "git@github.com:apache/groovy.git");
+
+        // Normalized paths for apache/groovy should share the same slug
+        let name1 = path1.file_name().unwrap().to_string_lossy();
+        assert!(name1.starts_with("apache-groovy-"));
+        let name2 = path2.file_name().unwrap().to_string_lossy();
+        assert!(name2.starts_with("apache-groovy-"));
+        let name3 = path3.file_name().unwrap().to_string_lossy();
+        assert!(name3.starts_with("apache-groovy-"));
+
+        // Different repository should have a different folder
+        let other = cache_dir_for_remote_url(&base, "https://github.com/NayanSrivastav/cynn.git");
+        let other_name = other.file_name().unwrap().to_string_lossy();
+        assert!(other_name.starts_with("NayanSrivastav-cynn-"));
+        assert_ne!(name1, other_name);
     }
 }

@@ -18,6 +18,17 @@ pub struct Target {
     pub function_name: Option<String>,
 }
 
+/// Metadata parsed from a remote Git URL or platform web URL (GitHub, GitLab, Bitbucket)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteTargetInfo {
+    pub repo_url: String,
+    pub git_ref: Option<String>,
+    pub file_path: Option<PathBuf>,
+    pub start_line: Option<usize>,
+    pub end_line: Option<usize>,
+    pub function_name: Option<String>,
+}
+
 impl Target {
     /// Create a target for an entire file
     pub fn for_file(path: impl Into<PathBuf>) -> Self {
@@ -53,6 +64,233 @@ impl Target {
     pub fn has_line_spec(&self) -> bool {
         self.start_line.is_some() || self.function_name.is_some()
     }
+
+    /// Parse a remote repository URL or web URL (e.g. GitHub/GitLab/Bitbucket blob/tree URLs)
+    #[allow(
+        clippy::too_many_lines,
+        clippy::case_sensitive_file_extension_comparisons
+    )]
+    pub fn parse_remote_url(raw: &str) -> Option<RemoteTargetInfo> {
+        let trimmed = raw.trim();
+        if !crate::git::is_remote_repo_url(trimmed) {
+            return None;
+        }
+
+        // 1. Check for inline colon syntax: <remote_url>.git:<path>:<line>
+        if let Some((repo_part, rest)) = trimmed.split_once(".git:") {
+            let repo_url = format!("{repo_part}.git");
+            if let Ok(sub_target) = rest.parse::<Target>() {
+                return Some(RemoteTargetInfo {
+                    repo_url,
+                    git_ref: None,
+                    file_path: Some(sub_target.path),
+                    start_line: sub_target.start_line,
+                    end_line: sub_target.end_line,
+                    function_name: sub_target.function_name,
+                });
+            }
+        }
+
+        // 2. Separate URL fragment (#...) or trailing colon (:...)
+        let (url_without_frag, frag) = if let Some((u, f)) = trimmed.split_once('#') {
+            (u.trim(), Some(f.trim()))
+        } else {
+            (trimmed, None)
+        };
+
+        let (url_base, line_spec, end_line_spec, func_spec) = if let Some(f) = frag {
+            let (s, e, func) = parse_line_fragment(f);
+            (url_without_frag, s, e, func)
+        } else if let Some((base, colon_part)) = url_without_frag.rsplit_once(':') {
+            if base.contains("://") || base.starts_with("git@") {
+                let (s, e, func) = parse_line_fragment(colon_part);
+                if s.is_some() || func.is_some() {
+                    (base, s, e, func)
+                } else {
+                    (url_without_frag, None, None, None)
+                }
+            } else {
+                (url_without_frag, None, None, None)
+            }
+        } else {
+            (url_without_frag, None, None, None)
+        };
+
+        // 3. Platform-specific URL decomposition
+        // GitHub: https://github.com/owner/repo/blob/ref/path or tree/ref/subpath or owner/repo
+        if let Some(rest) = url_base
+            .strip_prefix("https://github.com/")
+            .or_else(|| url_base.strip_prefix("http://github.com/"))
+        {
+            let parts: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+            if parts.len() >= 2 {
+                let owner = parts[0];
+                let repo = parts[1].trim_end_matches(".git");
+                let repo_url = format!("https://github.com/{owner}/{repo}.git");
+
+                if parts.len() >= 4 && parts[2] == "blob" {
+                    let git_ref = Some(parts[3].to_string());
+                    let file_path = Some(PathBuf::from(parts[4..].join("/")));
+                    return Some(RemoteTargetInfo {
+                        repo_url,
+                        git_ref,
+                        file_path,
+                        start_line: line_spec,
+                        end_line: end_line_spec,
+                        function_name: func_spec,
+                    });
+                } else if parts.len() >= 4 && parts[2] == "tree" {
+                    let git_ref = Some(parts[3].to_string());
+                    let file_path = if parts.len() > 4 {
+                        Some(PathBuf::from(parts[4..].join("/")))
+                    } else {
+                        None
+                    };
+                    return Some(RemoteTargetInfo {
+                        repo_url,
+                        git_ref,
+                        file_path,
+                        start_line: line_spec,
+                        end_line: end_line_spec,
+                        function_name: func_spec,
+                    });
+                } else if parts.len() == 2 {
+                    return Some(RemoteTargetInfo {
+                        repo_url,
+                        git_ref: None,
+                        file_path: None,
+                        start_line: None,
+                        end_line: None,
+                        function_name: None,
+                    });
+                }
+            }
+        }
+
+        // GitLab: https://gitlab.com/owner/repo/-/blob/ref/path or without /-/
+        if url_base.contains("gitlab")
+            && (url_base.contains("/blob/") || url_base.contains("/tree/"))
+        {
+            let marker = if url_base.contains("/blob/") {
+                "/blob/"
+            } else {
+                "/tree/"
+            };
+
+            if let Some((before_marker, after_marker)) = url_base.split_once(marker) {
+                let owner_part = before_marker.trim_end_matches("/-");
+                let repo_url = if owner_part.ends_with(".git") {
+                    owner_part.to_string()
+                } else {
+                    format!("{owner_part}.git")
+                };
+
+                let after_parts: Vec<&str> =
+                    after_marker.split('/').filter(|s| !s.is_empty()).collect();
+                if !after_parts.is_empty() {
+                    let git_ref = Some(after_parts[0].to_string());
+                    let file_path = if after_parts.len() > 1 {
+                        Some(PathBuf::from(after_parts[1..].join("/")))
+                    } else {
+                        None
+                    };
+
+                    return Some(RemoteTargetInfo {
+                        repo_url,
+                        git_ref,
+                        file_path,
+                        start_line: line_spec,
+                        end_line: end_line_spec,
+                        function_name: func_spec,
+                    });
+                }
+            }
+        }
+
+        // Bitbucket: https://bitbucket.org/owner/repo/src/ref/path
+        if url_base.contains("bitbucket.org") && url_base.contains("/src/") {
+            if let Some((before_src, after_src)) = url_base.split_once("/src/") {
+                let repo_url = if before_src.ends_with(".git") {
+                    before_src.to_string()
+                } else {
+                    format!("{before_src}.git")
+                };
+                let after_parts: Vec<&str> =
+                    after_src.split('/').filter(|s| !s.is_empty()).collect();
+                if !after_parts.is_empty() {
+                    let git_ref = Some(after_parts[0].to_string());
+                    let file_path = if after_parts.len() > 1 {
+                        Some(PathBuf::from(after_parts[1..].join("/")))
+                    } else {
+                        None
+                    };
+                    return Some(RemoteTargetInfo {
+                        repo_url,
+                        git_ref,
+                        file_path,
+                        start_line: line_spec,
+                        end_line: end_line_spec,
+                        function_name: func_spec,
+                    });
+                }
+            }
+        }
+
+        // Fallback: Generic remote git URL
+        let clean_repo = if url_base.ends_with(".git") {
+            url_base.to_string()
+        } else if url_base.starts_with("git@")
+            || url_base.starts_with("ssh://")
+            || url_base.starts_with("http")
+        {
+            format!("{url_base}.git")
+        } else {
+            url_base.to_string()
+        };
+
+        Some(RemoteTargetInfo {
+            repo_url: clean_repo,
+            git_ref: None,
+            file_path: None,
+            start_line: line_spec,
+            end_line: end_line_spec,
+            function_name: func_spec,
+        })
+    }
+}
+
+fn parse_line_fragment(f: &str) -> (Option<usize>, Option<usize>, Option<String>) {
+    let trimmed = f.trim();
+    if trimmed.is_empty() {
+        return (None, None, None);
+    }
+
+    let clean = if let Some(rest) = trimmed.strip_prefix('L') {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("lines-") {
+        rest
+    } else {
+        trimmed
+    };
+
+    if let Some((s_str, e_str)) = clean.split_once('-') {
+        let e_clean = e_str.trim().trim_start_matches('L');
+        if let (Ok(s), Ok(e)) = (s_str.trim().parse::<usize>(), e_clean.parse::<usize>()) {
+            return (Some(s), Some(e), None);
+        }
+    }
+
+    if let Some((s_str, e_str)) = clean.split_once(':') {
+        if let (Ok(s), Ok(e)) = (s_str.trim().parse::<usize>(), e_str.trim().parse::<usize>()) {
+            return (Some(s), Some(e), None);
+        }
+    }
+
+    if let Ok(line) = clean.parse::<usize>() {
+        return (Some(line), Some(line), None);
+    }
+
+    (None, None, Some(trimmed.to_string()))
 }
 
 impl FromStr for Target {
@@ -62,6 +300,18 @@ impl FromStr for Target {
         let s = s.trim();
         if s.is_empty() {
             return Err("Target string cannot be empty".to_string());
+        }
+
+        // Support remote web URLs directly in FromStr
+        if let Some(remote) = Self::parse_remote_url(s) {
+            if let Some(file_path) = remote.file_path {
+                return Ok(Self {
+                    path: file_path,
+                    start_line: remote.start_line,
+                    end_line: remote.end_line,
+                    function_name: remote.function_name,
+                });
+            }
         }
 
         // Support git log -L style: :func:path/to/file.rs
@@ -458,5 +708,97 @@ mod tests {
         let (start, end) = resolve_function_range(&lines, "executeJob").unwrap();
         assert_eq!(start, 2);
         assert_eq!(end, 5);
+    }
+
+    #[test]
+    fn test_parse_remote_url_github_blob_line_and_range() {
+        let single = Target::parse_remote_url(
+            "https://github.com/apache/groovy/blob/master/src/main/java/ASTNode.java#L42",
+        )
+        .unwrap();
+        assert_eq!(single.repo_url, "https://github.com/apache/groovy.git");
+        assert_eq!(single.git_ref.as_deref(), Some("master"));
+        assert_eq!(
+            single.file_path,
+            Some(PathBuf::from("src/main/java/ASTNode.java"))
+        );
+        assert_eq!(single.start_line, Some(42));
+        assert_eq!(single.end_line, Some(42));
+
+        let range = Target::parse_remote_url(
+            "https://github.com/apache/groovy/blob/main/src/main/java/ASTNode.java#L42-L60",
+        )
+        .unwrap();
+        assert_eq!(range.repo_url, "https://github.com/apache/groovy.git");
+        assert_eq!(range.start_line, Some(42));
+        assert_eq!(range.end_line, Some(60));
+
+        let colon_range = Target::parse_remote_url(
+            "https://github.com/apache/groovy/blob/v4.0.0/src/file.rs:10-25",
+        )
+        .unwrap();
+        assert_eq!(colon_range.git_ref.as_deref(), Some("v4.0.0"));
+        assert_eq!(colon_range.file_path, Some(PathBuf::from("src/file.rs")));
+        assert_eq!(colon_range.start_line, Some(10));
+        assert_eq!(colon_range.end_line, Some(25));
+    }
+
+    #[test]
+    fn test_parse_remote_url_github_tree_and_repo() {
+        let tree =
+            Target::parse_remote_url("https://github.com/apache/groovy/tree/master/sub/folder")
+                .unwrap();
+        assert_eq!(tree.repo_url, "https://github.com/apache/groovy.git");
+        assert_eq!(tree.git_ref.as_deref(), Some("master"));
+        assert_eq!(tree.file_path, Some(PathBuf::from("sub/folder")));
+
+        let repo = Target::parse_remote_url("https://github.com/apache/groovy").unwrap();
+        assert_eq!(repo.repo_url, "https://github.com/apache/groovy.git");
+        assert_eq!(repo.file_path, None);
+    }
+
+    #[test]
+    fn test_parse_remote_url_gitlab_and_bitbucket() {
+        let gl = Target::parse_remote_url(
+            "https://gitlab.com/gitlab-org/gitlab/-/blob/master/app/models/user.rb#L50-60",
+        )
+        .unwrap();
+        assert_eq!(gl.repo_url, "https://gitlab.com/gitlab-org/gitlab.git");
+        assert_eq!(gl.git_ref.as_deref(), Some("master"));
+        assert_eq!(gl.file_path, Some(PathBuf::from("app/models/user.rb")));
+        assert_eq!(gl.start_line, Some(50));
+        assert_eq!(gl.end_line, Some(60));
+
+        let bb = Target::parse_remote_url(
+            "https://bitbucket.org/atlassian/repo/src/master/path/to/file.py#lines-15:20",
+        )
+        .unwrap();
+        assert_eq!(bb.repo_url, "https://bitbucket.org/atlassian/repo.git");
+        assert_eq!(bb.git_ref.as_deref(), Some("master"));
+        assert_eq!(bb.file_path, Some(PathBuf::from("path/to/file.py")));
+        assert_eq!(bb.start_line, Some(15));
+        assert_eq!(bb.end_line, Some(20));
+    }
+
+    #[test]
+    fn test_parse_remote_inline_colon_and_target_from_str() {
+        let inline = Target::parse_remote_url(
+            "https://github.com/apache/groovy.git:src/main/java/ASTNode.java:42",
+        )
+        .unwrap();
+        assert_eq!(inline.repo_url, "https://github.com/apache/groovy.git");
+        assert_eq!(
+            inline.file_path,
+            Some(PathBuf::from("src/main/java/ASTNode.java"))
+        );
+        assert_eq!(inline.start_line, Some(42));
+
+        let direct: Target =
+            "https://github.com/apache/groovy/blob/master/src/main/java/ASTNode.java#L42"
+                .parse()
+                .unwrap();
+        assert_eq!(direct.path, PathBuf::from("src/main/java/ASTNode.java"));
+        assert_eq!(direct.start_line, Some(42));
+        assert_eq!(direct.end_line, Some(42));
     }
 }

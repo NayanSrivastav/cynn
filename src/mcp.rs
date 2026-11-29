@@ -230,25 +230,45 @@ fn execute_cynn_lineage(id: Option<Value>, arguments: &Value) -> JsonRpcResponse
         return make_tool_error(id, "Missing required argument 'target'");
     };
 
-    let repo_path = arguments
+    let repo_arg = arguments
         .get("repo")
         .and_then(serde_json::Value::as_str)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
+        .map(String::from);
 
     let diff = arguments
         .get("diff")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
 
-    let target: Target = match target_str.parse() {
-        Ok(t) => t,
-        Err(e) => {
-            return make_tool_error(id, format!("Invalid target: {e}"));
-        }
+    let parsed_remote = Target::parse_remote_url(target_str);
+    let (repo_str, target, git_ref) = if let Some(rt) = parsed_remote {
+        let r_url = repo_arg.unwrap_or(rt.repo_url);
+        let Some(file_path) = rt.file_path else {
+            return make_tool_error(
+                id,
+                format!(
+                    "Target '{target_str}' specifies remote repository without a file path. Use cynn_audit to audit this repository."
+                ),
+            );
+        };
+        let t = Target {
+            path: file_path,
+            start_line: rt.start_line,
+            end_line: rt.end_line,
+            function_name: rt.function_name,
+        };
+        (r_url, t, rt.git_ref)
+    } else {
+        let t: Target = match target_str.parse() {
+            Ok(t) => t,
+            Err(e) => {
+                return make_tool_error(id, format!("Invalid target: {e}"));
+            }
+        };
+        (repo_arg.unwrap_or_else(|| ".".to_string()), t, None)
     };
 
-    let repo = match GitRepo::discover(&repo_path) {
+    let repo = match GitRepo::discover_or_clone(Path::new(&repo_str), git_ref.as_deref()) {
         Ok(r) => r,
         Err(e) => {
             return make_tool_error(id, format!("Git discovery failed: {e}"));
@@ -313,11 +333,10 @@ fn execute_cynn_audit(id: Option<Value>, arguments: &Value) -> JsonRpcResponse {
         .and_then(serde_json::Value::as_str)
         .unwrap_or(".");
 
-    let repo_path = arguments
+    let repo_arg = arguments
         .get("repo")
         .and_then(serde_json::Value::as_str)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
+        .map(String::from);
 
     let min_dormant_months = arguments
         .get("min_dormant_months")
@@ -340,7 +359,35 @@ fn execute_cynn_audit(id: Option<Value>, arguments: &Value) -> JsonRpcResponse {
         })
         .unwrap_or_default();
 
-    let repo = match GitRepo::discover(&repo_path) {
+    let (repo_str, audit_rel_path, git_ref) = if let Some(ref r) = repo_arg {
+        if crate::git::is_remote_repo_url(r) {
+            (r.clone(), PathBuf::from(path_str), None)
+        } else if crate::git::is_remote_repo_url(path_str) {
+            let remote_target = Target::parse_remote_url(path_str);
+            let (r_url, r_path, r_ref) = if let Some(rt) = remote_target {
+                let sub = rt.file_path.unwrap_or_else(|| PathBuf::from("."));
+                (rt.repo_url, sub, rt.git_ref)
+            } else {
+                (path_str.to_string(), PathBuf::from("."), None)
+            };
+            (r_url, r_path, r_ref)
+        } else {
+            (r.clone(), PathBuf::from(path_str), None)
+        }
+    } else if crate::git::is_remote_repo_url(path_str) {
+        let remote_target = Target::parse_remote_url(path_str);
+        let (r_url, r_path, r_ref) = if let Some(rt) = remote_target {
+            let sub = rt.file_path.unwrap_or_else(|| PathBuf::from("."));
+            (rt.repo_url, sub, rt.git_ref)
+        } else {
+            (path_str.to_string(), PathBuf::from("."), None)
+        };
+        (r_url, r_path, r_ref)
+    } else {
+        (".".to_string(), PathBuf::from(path_str), None)
+    };
+
+    let repo = match GitRepo::discover_or_clone(Path::new(&repo_str), git_ref.as_deref()) {
         Ok(r) => r,
         Err(e) => {
             return make_tool_error(id, format!("Git discovery failed: {e}"));
@@ -349,7 +396,7 @@ fn execute_cynn_audit(id: Option<Value>, arguments: &Value) -> JsonRpcResponse {
 
     let report = match run_audit(
         &repo,
-        Path::new(path_str),
+        &audit_rel_path,
         min_dormant_months,
         ignore_revs_file.as_deref(),
         &ignore_revs,
