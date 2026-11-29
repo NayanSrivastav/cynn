@@ -260,13 +260,20 @@ For AI agents and human auditors, distinguishing hard verified historical eviden
 
 ## Agent Integration & MCP Protocol
 
-`cynn` can be consumed by AI coding agents either as a persistent **Model Context Protocol (MCP)** stdio server or via direct CLI JSON execution (`--json`).
+`cynn` is built from the ground up as an **Agent Forensic Primitive**. It can be consumed by AI coding agents either as a persistent **Model Context Protocol (MCP)** stdio server or via direct CLI JSON execution (`--json`).
 
 ### 1. Connecting via Model Context Protocol (MCP)
 
-Add `cynn` to your agent configuration:
+`cynn` exposes a high-performance JSON-RPC stdio server compliant with the standard [Model Context Protocol (MCP)](https://modelcontextprotocol.io/).
 
-#### Claude Desktop / Claude Code (`claude_desktop_config.json` or `.mcp.json`):
+#### Client Configuration
+
+##### Claude Code CLI
+Add `cynn` directly with a single command:
+```bash
+claude mcp add cynn -- cynn --mcp
+```
+Or create a project-level `.mcp.json`:
 ```json
 {
   "mcpServers": {
@@ -278,7 +285,8 @@ Add `cynn` to your agent configuration:
 }
 ```
 
-#### Cursor (`.cursor/mcp.json`):
+##### Claude Desktop
+Add to `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS) or `%APPDATA%\Claude\claude_desktop_config.json` (Windows):
 ```json
 {
   "mcpServers": {
@@ -290,15 +298,109 @@ Add `cynn` to your agent configuration:
 }
 ```
 
-#### Registered MCP Tools
-* **`cynn_lineage`**: Reconstruct the true genesis commit, PR discussions, reviewer rationale, and confidence metrics for any line range or function before modifying legacy code.
-  * Parameters: `target` (required, e.g. `'src/main.rs:1-10'`, `'file.rs:42'`, `'file.rs:function_name'`), `repo` (optional), `diff` (optional bool), `ignore_revs` (optional array of SHAs), `ignore_revs_file` (optional path).
-* **`cynn_audit`**: Audit a file or directory for dormant legacy code, unrecorded rationale, and risk hot spots.
-  * Parameters: `path` (optional, default: `'.'`), `repo` (optional), `min_dormant_months` (optional integer, default: `24`), `ignore_revs` (optional array), `ignore_revs_file` (optional path).
+##### Cursor
+Add to your project's `.cursor/mcp.json` or through **Cursor Settings > Features > MCP > Add New MCP Server**:
+```json
+{
+  "mcpServers": {
+    "cynn": {
+      "command": "cynn",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+##### VS Code & GitHub Copilot Chat
+Add to `.vscode/settings.json`:
+```json
+{
+  "github.copilot.chat.mcpServers": {
+    "cynn": {
+      "command": "cynn",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+##### Cline / Roo Code
+Add to `cline_mcp_settings.json`:
+```json
+{
+  "mcpServers": {
+    "cynn": {
+      "command": "cynn",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
 
 ---
 
-### 2. Direct CLI JSON Execution
+#### Registered MCP Tools
+
+| Tool | Purpose | Parameters |
+| :--- | :--- | :--- |
+| **`cynn_lineage`** | Reconstruct true genesis commit, PR discussions, reviewer decisions, and confidence for any line range or method. | `target` (string, required): e.g. `'src/main.rs:1-10'`, `'billing.ts:processRefund'`, or `'calc.rs:42'`<br>`repo` (string, optional): Repository path (defaults to current directory)<br>`diff` (bool, optional): Include introducing unified diff patch<br>`ignore_revs` (string[], optional): List of commit SHAs to ignore<br>`ignore_revs_file` (string, optional): Path to file listing commits to ignore |
+| **`cynn_audit`** | Audit a file or directory for dormant legacy code, unrecorded rationale, and risk hot spots. | `path` (string, optional, default: `'.'`): Path to audit<br>`repo` (string, optional): Repository path<br>`min_dormant_months` (int, optional, default: `24`): Dormancy threshold<br>`ignore_revs` (string[], optional): Commit SHAs to ignore<br>`ignore_revs_file` (string, optional): Path to ignore-revs file |
+
+---
+
+### 2. Real-World Agent Interaction Examples
+
+#### Example 1: The Pre-Refactoring Safety Check
+> **Human Prompt to Agent:**  
+> *"Before refactoring the `cleanup` method in `MessageSyncHistoryCleanupService.java`, use cynn to check why it was originally introduced and if any reviewer constraints exist."*
+
+**Agent Tool Call:**
+```json
+{
+  "name": "cynn_lineage",
+  "arguments": {
+    "target": "application/src/main/java/.../MessageSyncHistoryCleanupService.java:cleanup"
+  }
+}
+```
+**Agent Finding:**  
+The agent discovers commit `0613452` (MR `!1075`, Jira `COLL-7221`) introduced the method to resolve deadlocks during high-volume sync flushes. The agent preserves the defensive lock without introducing a regression.
+
+#### Example 2: Module Health & Risk Audit
+> **Human Prompt to Agent:**  
+> *"Audit the `application/src/main/java` module with cynn. Report files flagged as High or Critical risk and explain why."*
+
+**Agent Tool Call:**
+```json
+{
+  "name": "cynn_audit",
+  "arguments": {
+    "path": "application/src/main/java",
+    "min_dormant_months": 24
+  }
+}
+```
+**Agent Finding:**  
+The agent receives a deterministic, sorted report identifying files untouched for 59 months with zero recorded commit rationale, prioritizing refactoring candidates safely.
+
+#### Example 3: Bypassing Formatter Commits
+> **Human Prompt to Agent:**  
+> *"Trace lines 20-30 in `calc.rs`, ignoring the reformatting commit `31ed145`."*
+
+**Agent Tool Call:**
+```json
+{
+  "name": "cynn_lineage",
+  "arguments": {
+    "target": "calc.rs:20-30",
+    "ignore_revs": ["31ed145"]
+  }
+}
+```
+
+---
+
+### 3. Direct CLI JSON Execution & Schemas
 
 AI coding agents can also invoke `cynn` directly with `--json` to retrieve structured provenance:
 
@@ -371,6 +473,41 @@ cynn src/billing/stripe_webhook.ts:88 --json
       "summary": "feat: handle duplicate sandbox webhook retries from Stripe API v2",
       "pr_reference": "#412",
       "is_genesis": true
+    }
+  ]
+```
+
+#### Audit Output Schema (`cynn audit <dir> --json`)
+
+```json
+{
+  "target_path": "application/src/main/java",
+  "scanned_files": 104,
+  "min_dormant_months": 24,
+  "critical_count": 0,
+  "high_risk_count": 10,
+  "medium_risk_count": 94,
+  "low_risk_count": 0,
+  "dormant_count": 10,
+  "unrecorded_intent_count": 0,
+  "items": [
+    {
+      "file_path": "application/src/main/java/LegacyService.java",
+      "total_lines": 340,
+      "primary_sha": "e819b2c",
+      "author": "Sarah Chen",
+      "date": "2021-03-15",
+      "confidence": "high",
+      "intent": "feat: introduce distributed state sync across message brokers with deduplication guardrails…",
+      "is_multi_origin": true,
+      "origin_slices_count": 4,
+      "is_dormant": true,
+      "age_months": 44,
+      "risk_tier": "high",
+      "risk_reasons": [
+        "Untouched for 44 months",
+        "High churn composition across 4 origin slices"
+      ]
     }
   ]
 }

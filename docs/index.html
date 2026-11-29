@@ -293,6 +293,7 @@
         </a>
         <div class="nav-links">
           <a href="#agents">For AI Agents</a>
+          <a href="#mcp">MCP Protocol</a>
           <a href="#confidence-tiers">Confidence Tiers</a>
           <a href="#features">Features</a>
           <a href="#comparison">Why Not Blame?</a>
@@ -374,6 +375,49 @@
           <div class="agent-card success">
             <h4><span style="color: #22c55e;">✓</span> With cynn (--json)</h4>
             <p><strong>The Pre-Refactoring Invariant:</strong><br>The agent queries <code>cynn &lt;file&gt;:&lt;lines&gt; --json</code> before refactoring. It receives the true origin PR discussion, reviewer constraints, and linked issues, safely preserving edge cases.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Dedicated Model Context Protocol (MCP) Section -->
+    <section class="container" id="mcp" style="padding: 40px 0 60px;">
+      <h2 class="section-title">Model Context Protocol (MCP) Integration</h2>
+      <p style="text-align: center; color: var(--text-dim); max-width: 780px; margin: -20px auto 40px;">
+        Connect <code>cynn</code> directly to <strong>Claude Code</strong>, <strong>Cursor</strong>, <strong>GitHub Copilot</strong>, and <strong>Cline</strong> via persistent stdio JSON-RPC.
+      </p>
+
+      <div class="grid" style="grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 24px;">
+        <div class="card" style="border-top: 3px solid var(--accent);">
+          <h3>Claude Desktop & Claude Code</h3>
+          <p style="margin-bottom: 12px;">Add with one command or configure in <code>claude_desktop_config.json</code>:</p>
+          <pre style="background: #090d16; padding: 12px; border-radius: 8px; font-size: 0.82rem; overflow-x: auto; color: #38bdf8; border: 1px solid #1f2937;">claude mcp add cynn -- cynn --mcp</pre>
+        </div>
+
+        <div class="card" style="border-top: 3px solid var(--purple);">
+          <h3>Cursor & VS Code Copilot</h3>
+          <p style="margin-bottom: 12px;">Add to <code>.cursor/mcp.json</code> or VS Code <code>settings.json</code>:</p>
+          <pre style="background: #090d16; padding: 12px; border-radius: 8px; font-size: 0.82rem; overflow-x: auto; color: #c084fc; border: 1px solid #1f2937;">{
+  "mcpServers": {
+    "cynn": {
+      "command": "cynn",
+      "args": ["--mcp"]
+    }
+  }
+}</pre>
+        </div>
+      </div>
+
+      <div style="margin-top: 32px; background: var(--card-bg); border: 1px solid var(--card-border); border-radius: 12px; padding: 24px;">
+        <h3 style="margin-bottom: 16px;">Registered MCP Tools for Autonomous Agents</h3>
+        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 20px;">
+          <div>
+            <h4 style="color: var(--accent); font-family: var(--font-mono); font-size: 1rem; margin-bottom: 6px;">cynn_lineage</h4>
+            <p style="color: var(--text-dim); font-size: 0.9rem;">Trace true genesis commit, PR review discussions, reviewer decisions, and confidence for any line range (<code>file:1-10</code>) or function (<code>file:cleanup</code>).</p>
+          </div>
+          <div>
+            <h4 style="color: var(--green); font-family: var(--font-mono); font-size: 1rem; margin-bottom: 6px;">cynn_audit</h4>
+            <p style="color: var(--text-dim); font-size: 0.9rem;">Audit files or directories for dormant code, unrecorded rationale, and risk hot spots with automated risk tiering (<code>Critical</code>, <code>High</code>, <code>Medium</code>, <code>Low</code>).</p>
           </div>
         </div>
       </div>
