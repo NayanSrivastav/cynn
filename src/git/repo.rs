@@ -25,6 +25,7 @@ pub struct BlameEntry {
     pub author_time: i64,
     pub summary: String,
     pub code: String,
+    pub filename: String,
 }
 
 /// Remote platform classification
@@ -55,6 +56,41 @@ pub struct RemoteInfo {
     pub owner_repo: String,
     pub raw_url: String,
 }
+
+static WARNED_UNKNOWN_SHAS: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
+    std::sync::Mutex::new(None);
+
+fn warn_unknown_sha(sha: &str) {
+    let msg = format!("Warning: skipping unknown commit in ignore revs: {sha}");
+    if let Ok(mut guard) = WARNED_UNKNOWN_SHAS.lock() {
+        let set = guard.get_or_insert_with(std::collections::HashSet::new);
+        if set.insert(sha.to_string()) {
+            eprintln!("{msg}");
+        }
+    } else {
+        eprintln!("{msg}");
+    }
+}
+
+/// Prepared ignore-rev options for git blame traversal
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedIgnoreArgs {
+    pub ignore_file: Option<PathBuf>,
+    pub cli_revs: Vec<String>,
+    pub all_ignored_revs: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct IgnoreCacheKey {
+    repo_root: PathBuf,
+    custom_file: Option<PathBuf>,
+    file_mtime: Option<std::time::SystemTime>,
+    ignore_revs: Vec<String>,
+}
+
+static IGNORE_ARGS_CACHE: std::sync::Mutex<
+    Option<std::collections::HashMap<IgnoreCacheKey, PreparedIgnoreArgs>>,
+> = std::sync::Mutex::new(None);
 
 pub struct GitRepo {
     pub root: PathBuf,
@@ -215,13 +251,212 @@ impl GitRepo {
         })
     }
 
-    /// Run git blame on a specific line or range with whitespace/noise filtering and movement detection
-    pub fn blame_lines(
+    /// Check for .git-blame-ignore-revs in repo root, git config blame.ignoreRevsFile, or custom path
+    pub fn find_ignore_revs_file(&self, custom: Option<&Path>) -> Option<PathBuf> {
+        if let Some(p) = custom {
+            let full = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                self.root.join(p)
+            };
+            if full.is_file() {
+                return Some(full);
+            }
+        }
+        // 1. Direct file in repo root
+        let default_file = self.root.join(".git-blame-ignore-revs");
+        if default_file.is_file() {
+            return Some(default_file);
+        }
+        // 2. Git config blame.ignoreRevsFile
+        let output = Command::new("git")
+            .arg("config")
+            .arg("--get")
+            .arg("blame.ignoreRevsFile")
+            .current_dir(&self.root)
+            .output()
+            .ok()?;
+        if output.status.success() {
+            let path_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !path_str.is_empty() {
+                let p = PathBuf::from(&path_str);
+                let full_path = if p.is_absolute() {
+                    p
+                } else {
+                    self.root.join(p)
+                };
+                if full_path.is_file() {
+                    return Some(full_path);
+                }
+            }
+        }
+        None
+    }
+
+    /// Expand a short or full SHA (4+ characters) to its full 40/64 character hex commit SHA,
+    /// verifying that it actually exists as a commit in this repository.
+    pub fn expand_sha(&self, sha: &str) -> Option<String> {
+        let trimmed = sha.trim();
+        if trimmed.is_empty() || trimmed.len() < 4 {
+            return None;
+        }
+
+        let output = Command::new("git")
+            .args(["rev-parse", "--verify", "--quiet"])
+            .arg(format!("{trimmed}^{{commit}}"))
+            .current_dir(&self.root)
+            .output()
+            .ok()?;
+
+        if output.status.success() {
+            let full = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !full.is_empty() {
+                return Some(full);
+            }
+        }
+
+        None
+    }
+
+    fn sanitize_ignore_file(
+        &self,
+        file_path: &Path,
+        all_ignored_revs: &mut Vec<String>,
+    ) -> Option<PathBuf> {
+        let content = std::fs::read_to_string(file_path).ok()?;
+        let mut needs_sanitization = false;
+        let mut expanded_lines = Vec::new();
+        let mut valid_file_revs_count = 0;
+
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                expanded_lines.push(line.to_string());
+                continue;
+            }
+
+            let (sha_part, comment_part) = if let Some(idx) = trimmed.find('#') {
+                (trimmed[..idx].trim(), Some(&trimmed[idx..]))
+            } else {
+                (trimmed, None)
+            };
+
+            if sha_part.is_empty() {
+                expanded_lines.push(line.to_string());
+                continue;
+            }
+
+            if let Some(full) = self.expand_sha(sha_part) {
+                if full != sha_part {
+                    needs_sanitization = true;
+                }
+                all_ignored_revs.push(full.clone());
+                valid_file_revs_count += 1;
+                if let Some(comment) = comment_part {
+                    expanded_lines.push(format!("{full} {comment}"));
+                } else {
+                    expanded_lines.push(full);
+                }
+            } else {
+                needs_sanitization = true;
+                warn_unknown_sha(sha_part);
+            }
+        }
+
+        if !needs_sanitization {
+            return Some(file_path.to_path_buf());
+        }
+
+        if valid_file_revs_count == 0 {
+            return None;
+        }
+
+        let temp_path = std::env::temp_dir().join(format!(
+            "cynn_ignore_revs_{}_{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+
+        if std::fs::write(&temp_path, expanded_lines.join("\n") + "\n").is_ok() {
+            Some(temp_path)
+        } else {
+            Some(file_path.to_path_buf())
+        }
+    }
+
+    /// Prepare ignore-rev options, expanding any short SHAs into full hashes and
+    /// skipping unknown commits (with a warning) so git blame never fails with "invalid object name".
+    pub fn prepare_ignore_args(
+        &self,
+        custom: Option<&Path>,
+        ignore_revs: &[String],
+    ) -> PreparedIgnoreArgs {
+        let ignore_file = self.find_ignore_revs_file(custom);
+        let file_mtime = ignore_file
+            .as_ref()
+            .and_then(|f| std::fs::metadata(f).and_then(|m| m.modified()).ok());
+
+        let cache_key = IgnoreCacheKey {
+            repo_root: self.root.clone(),
+            custom_file: custom.map(Path::to_path_buf),
+            file_mtime,
+            ignore_revs: ignore_revs.to_vec(),
+        };
+
+        if let Ok(mut guard) = IGNORE_ARGS_CACHE.lock() {
+            let map = guard.get_or_insert_with(std::collections::HashMap::new);
+            if let Some(cached) = map.get(&cache_key) {
+                return cached.clone();
+            }
+        }
+
+        let mut cli_revs = Vec::new();
+        let mut all_ignored_revs = Vec::new();
+
+        for rev in ignore_revs {
+            let trimmed = rev.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(full) = self.expand_sha(trimmed) {
+                cli_revs.push(full.clone());
+                all_ignored_revs.push(full);
+            } else {
+                warn_unknown_sha(trimmed);
+            }
+        }
+
+        let resolved_file = if let Some(ref file_path) = ignore_file {
+            self.sanitize_ignore_file(file_path, &mut all_ignored_revs)
+        } else {
+            None
+        };
+
+        let result = PreparedIgnoreArgs {
+            ignore_file: resolved_file,
+            cli_revs,
+            all_ignored_revs,
+        };
+
+        if let Ok(mut guard) = IGNORE_ARGS_CACHE.lock() {
+            let map = guard.get_or_insert_with(std::collections::HashMap::new);
+            map.insert(cache_key, result.clone());
+        }
+
+        result
+    }
+
+    /// Run git blame on a specific line or range with whitespace/noise filtering, ignore-revs, and movement detection
+    pub fn blame_lines_with_options(
         &self,
         rel_path: &Path,
         start_line: usize,
         end_line: usize,
         ignore_whitespace: bool,
+        custom_ignore_revs_file: Option<&Path>,
+        ignore_revs: &[String],
     ) -> Result<Vec<BlameEntry>, String> {
         let mut cmd = Command::new("git");
         cmd.arg("blame")
@@ -230,6 +465,16 @@ impl GitRepo {
 
         if ignore_whitespace {
             cmd.arg("-w").arg("-C").arg("-C").arg("-M");
+        }
+
+        let prep = self.prepare_ignore_args(custom_ignore_revs_file, ignore_revs);
+
+        if let Some(ref ignore_file) = prep.ignore_file {
+            cmd.arg("--ignore-revs-file").arg(ignore_file);
+        }
+
+        for rev in &prep.cli_revs {
+            cmd.arg("--ignore-rev").arg(rev);
         }
 
         cmd.arg("--").arg(rel_path).current_dir(&self.root);
@@ -248,22 +493,51 @@ impl GitRepo {
         )))
     }
 
-    /// Run both deep genesis blame (-w -C -C -M) and plain HEAD blame for comparison
-    pub fn blame_lines_with_head(
+    /// Run git blame on a specific line or range with whitespace/noise filtering and movement detection
+    pub fn blame_lines(
         &self,
         rel_path: &Path,
         start_line: usize,
         end_line: usize,
+        ignore_whitespace: bool,
+    ) -> Result<Vec<BlameEntry>, String> {
+        self.blame_lines_with_options(rel_path, start_line, end_line, ignore_whitespace, None, &[])
+    }
+
+    /// Run both deep genesis blame (-w -C -C -M) and plain HEAD blame for comparison with ignore-rev options
+    pub fn blame_lines_with_head_options(
+        &self,
+        rel_path: &Path,
+        start_line: usize,
+        end_line: usize,
+        custom_ignore_revs_file: Option<&Path>,
+        ignore_revs: &[String],
     ) -> Result<(Vec<BlameEntry>, Vec<BlameEntry>), String> {
-        let genesis_blame = self.blame_lines(rel_path, start_line, end_line, true)?;
+        let genesis_blame = self.blame_lines_with_options(
+            rel_path,
+            start_line,
+            end_line,
+            true,
+            custom_ignore_revs_file,
+            ignore_revs,
+        )?;
 
         let mut cmd = Command::new("git");
         cmd.arg("blame")
             .arg("--line-porcelain")
-            .arg(format!("-L{start_line},{end_line}"))
-            .arg("--")
-            .arg(rel_path)
-            .current_dir(&self.root);
+            .arg(format!("-L{start_line},{end_line}"));
+
+        let prep = self.prepare_ignore_args(custom_ignore_revs_file, ignore_revs);
+
+        if let Some(ref ignore_file) = prep.ignore_file {
+            cmd.arg("--ignore-revs-file").arg(ignore_file);
+        }
+
+        for rev in &prep.cli_revs {
+            cmd.arg("--ignore-rev").arg(rev);
+        }
+
+        cmd.arg("--").arg(rel_path).current_dir(&self.root);
 
         let output = cmd
             .output()
@@ -276,6 +550,53 @@ impl GitRepo {
         };
 
         Ok((genesis_blame, head_blame))
+    }
+
+    /// Run both deep genesis blame (-w -C -C -M) and plain HEAD blame for comparison
+    pub fn blame_lines_with_head(
+        &self,
+        rel_path: &Path,
+        start_line: usize,
+        end_line: usize,
+    ) -> Result<(Vec<BlameEntry>, Vec<BlameEntry>), String> {
+        self.blame_lines_with_head_options(rel_path, start_line, end_line, None, &[])
+    }
+
+    /// Get the unix timestamp of the most recent commit touching a file, skipping any ignored revisions
+    pub fn get_file_last_modified_time_with_ignore(
+        &self,
+        rel_path: &Path,
+        custom_ignore_revs_file: Option<&Path>,
+        ignore_revs: &[String],
+    ) -> Option<i64> {
+        let git_path = rel_path.to_string_lossy().replace('\\', "/");
+        let prep = self.prepare_ignore_args(custom_ignore_revs_file, ignore_revs);
+
+        let output = Command::new("git")
+            .args(["log", "-n", "10", "--format=%H %ct", "--"])
+            .arg(&git_path)
+            .current_dir(&self.root)
+            .output()
+            .ok()?;
+
+        if !output.status.success() {
+            return None;
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for line in stdout.lines() {
+            let mut parts = line.split_whitespace();
+            let sha = parts.next()?;
+            let ts_str = parts.next()?;
+            let is_ignored = prep
+                .all_ignored_revs
+                .iter()
+                .any(|r| sha.starts_with(r) || r.starts_with(sha));
+            if !is_ignored {
+                return ts_str.parse::<i64>().ok();
+            }
+        }
+        None
     }
 
     /// Read lines of a file from the repository worktree, falling back to git show HEAD:<path>
@@ -431,6 +752,7 @@ impl GitRepo {
         let mut author_mail = String::new();
         let mut author_time = 0;
         let mut summary = String::new();
+        let mut filename = String::new();
 
         for line in content.lines() {
             if let Some(rest) = line.strip_prefix('\t') {
@@ -444,6 +766,7 @@ impl GitRepo {
                     author_time,
                     summary: summary.clone(),
                     code: rest.to_string(),
+                    filename: filename.clone(),
                 });
             } else if line.len() >= 40 && line.chars().take(40).all(|c| c.is_ascii_hexdigit()) {
                 let parts: Vec<&str> = line.split_whitespace().collect();
@@ -460,6 +783,8 @@ impl GitRepo {
                 author_time = val.parse().unwrap_or(0);
             } else if let Some(val) = line.strip_prefix("summary ") {
                 summary = val.to_string();
+            } else if let Some(val) = line.strip_prefix("filename ") {
+                filename = val.to_string();
             }
         }
 

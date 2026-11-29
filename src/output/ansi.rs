@@ -39,16 +39,24 @@ pub fn render_ansi(dossier: &LineageDossier) -> String {
         for slice in &dossier.origins {
             let status = if slice.fallback_used {
                 "[unverified-fallback]".red().to_string()
+            } else if slice.is_copy {
+                "[copied-from-elsewhere]".dimmed().to_string()
             } else if slice.history_resolved {
                 "[resolved]".green().to_string()
             } else {
                 "[blame-fallback]".dimmed().to_string()
             };
+            let pr_tag = slice
+                .pr_reference
+                .as_deref()
+                .map(|p| format!(" {}", p.bright_magenta()))
+                .unwrap_or_default();
             out.push_str(&format!(
-                "   Lines {}-{}: {} {} by {} ({})\n",
+                "   Lines {}-{}: {}{} {} by {} ({})\n",
                 slice.line_start,
                 slice.line_end,
                 slice.short_sha.yellow(),
+                pr_tag,
                 status,
                 slice.author.green(),
                 slice.date.dimmed()
@@ -78,11 +86,12 @@ pub fn render_ansi(dossier: &LineageDossier) -> String {
         } else {
             String::new()
         };
-        out.push_str(&format!(
-            "{}{}\n",
-            "📌 Genesis (Introducing Commit)".bold(),
-            fallback_tag
-        ));
+        let title = if dossier.is_multi_origin {
+            "📌 Genesis (Introducing Commit - Oldest Origin)"
+        } else {
+            "📌 Genesis (Introducing Commit)"
+        };
+        out.push_str(&format!("{}{}\n", title.bold(), fallback_tag));
         out.push_str(&format!(
             "   Commit:    {} ({})\n",
             genesis.short_sha.yellow().bold(),
@@ -188,6 +197,9 @@ pub fn render_ansi(dossier: &LineageDossier) -> String {
         "   Confidence Docs: {}\n",
         dossier.confidence_docs.underline().blue()
     ));
+    if let Some(ref ign) = dossier.ignored_revs_file {
+        out.push_str(&format!("   Ignored Revs:  {}\n", ign.dimmed()));
+    }
     if !dossier.rejected_prs.is_empty() {
         for rej in &dossier.rejected_prs {
             out.push_str(&format!(
@@ -444,28 +456,33 @@ fn render_header_box(dossier: &LineageDossier, out: &mut String) {
     ));
 }
 
+/// Strip all ANSI escape sequences from a string to produce clean, plain text
+pub fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                while let Some(&next) = chars.peek() {
+                    chars.next();
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::accordion::{AccordionLine, AccordionSnippet};
     use crate::core::Confidence;
-
-    fn strip_ansi(s: &str) -> String {
-        let mut out = String::new();
-        let mut in_escape = false;
-        for c in s.chars() {
-            if c == '\x1b' {
-                in_escape = true;
-            } else if in_escape {
-                if c == 'm' {
-                    in_escape = false;
-                }
-            } else {
-                out.push(c);
-            }
-        }
-        out
-    }
 
     #[test]
     fn test_char_width_and_visible_width() {
@@ -523,6 +540,7 @@ mod tests {
             confidence_docs: "https://example.com".to_string(),
             rejected_prs: Vec::new(),
             genesis_diff: None,
+            ignored_revs_file: None,
         };
 
         let rendered = render_ansi(&dossier);
@@ -577,6 +595,7 @@ mod tests {
             confidence_docs: "https://example.com".to_string(),
             rejected_prs: Vec::new(),
             genesis_diff: None,
+            ignored_revs_file: None,
         };
 
         let rendered = render_ansi(&dossier);

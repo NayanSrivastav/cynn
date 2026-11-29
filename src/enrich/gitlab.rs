@@ -94,6 +94,7 @@ pub fn fetch_gitlab_mr_api(
     commit_sha: &str,
     commit_subject: &str,
     commit_body: &str,
+    fetch_discussions: bool,
 ) -> (Option<PrDetails>, Vec<RejectedPrDecision>) {
     let encoded_repo = owner_repo.replace('/', "%2F");
     let mr_url = format!(
@@ -182,32 +183,34 @@ pub fn fetch_gitlab_mr_api(
 
     let mut reviewer_highlights = Vec::new();
 
-    // Fetch MR discussions/notes
-    let notes_url = format!(
-        "https://{host}/api/v4/projects/{encoded_repo}/merge_requests/{iid}/notes?per_page=20"
-    );
-    if let Ok(mut notes_res) = ureq::get(&notes_url)
-        .header("PRIVATE-TOKEN", token)
-        .header("User-Agent", "cynn")
-        .call()
-    {
-        if let Ok(notes_val) = notes_res.body_mut().read_json::<serde_json::Value>() {
-            if let Some(notes_arr) = notes_val.as_array() {
-                for n in notes_arr {
-                    let n_body = n["body"].as_str().unwrap_or("").trim();
-                    let system = n["system"].as_bool().unwrap_or(false);
-                    if !system && n_body.len() > 10 {
-                        let author = n["author"]["username"]
-                            .as_str()
-                            .unwrap_or("collaborator")
-                            .to_string();
-                        reviewer_highlights.push(ReviewHighlight {
-                            author,
-                            body: n_body.to_string(),
-                            review_state: Some("NOTE".to_string()),
-                            url: None,
-                            is_technical: is_technical_rationale(n_body),
-                        });
+    if fetch_discussions {
+        // Fetch MR discussions/notes
+        let notes_url = format!(
+            "https://{host}/api/v4/projects/{encoded_repo}/merge_requests/{iid}/notes?per_page=20"
+        );
+        if let Ok(mut notes_res) = ureq::get(&notes_url)
+            .header("PRIVATE-TOKEN", token)
+            .header("User-Agent", "cynn")
+            .call()
+        {
+            if let Ok(notes_val) = notes_res.body_mut().read_json::<serde_json::Value>() {
+                if let Some(notes_arr) = notes_val.as_array() {
+                    for n in notes_arr {
+                        let n_body = n["body"].as_str().unwrap_or("").trim();
+                        let system = n["system"].as_bool().unwrap_or(false);
+                        if !system && n_body.len() > 10 {
+                            let author = n["author"]["username"]
+                                .as_str()
+                                .unwrap_or("collaborator")
+                                .to_string();
+                            reviewer_highlights.push(ReviewHighlight {
+                                author,
+                                body: n_body.to_string(),
+                                review_state: Some("NOTE".to_string()),
+                                url: None,
+                                is_technical: is_technical_rationale(n_body),
+                            });
+                        }
                     }
                 }
             }
@@ -239,6 +242,7 @@ pub fn resolve_gitlab_mr(
     commit_subject: &str,
     commit_body: &str,
     manual_token: Option<&str>,
+    fetch_discussions: bool,
 ) -> (Option<PrDetails>, Vec<RejectedPrDecision>) {
     let host = remote_info.map(|r| r.host.as_str()).unwrap_or("gitlab.com");
     let owner_repo = remote_info.map(|r| r.owner_repo.as_str()).unwrap_or("");
@@ -257,6 +261,7 @@ pub fn resolve_gitlab_mr(
                 commit_sha,
                 commit_subject,
                 commit_body,
+                fetch_discussions,
             );
             all_rejected.extend(rejected);
             if let Some(details) = details {
@@ -359,7 +364,7 @@ pub fn resolve_gitlab_mr(
     )
 }
 
-fn parse_gitlab_trailer(
+pub fn parse_gitlab_trailer(
     remote_info: Option<&RemoteInfo>,
     subject: &str,
     body: &str,

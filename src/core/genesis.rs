@@ -3,10 +3,12 @@ use crate::core::Target;
 use crate::enrich::github::PrDetails;
 use crate::enrich::match_pr::AssociationKind;
 pub use crate::enrich::match_pr::RejectedPrDecision;
-use crate::enrich::provider::resolve_remote_context;
+use crate::enrich::provider::{resolve_remote_context, resolve_remote_context_fast};
 use crate::enrich::test_match::find_related_tests;
-use crate::git::{CommitInfo, GitRepo};
+use crate::git::{CommitInfo, GitRepo, PlatformKind};
 use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::process::Command;
 
 /// Confidence classification based strictly on verifiable historical evidence depth
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +67,10 @@ pub struct OriginSlice {
     pub history_resolved: bool,
     /// Indicates whether line-history reconstruction fell back to the current HEAD blame commit.
     pub fallback_used: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_reference: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_copy: bool,
 }
 
 /// Evolution milestone representing a historical touchpoint for the code
@@ -112,6 +118,8 @@ pub struct LineageDossier {
     pub genesis_diff: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rejected_prs: Vec<RejectedPrDecision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignored_revs_file: Option<String>,
 }
 
 pub struct GenesisAnalyzer<'a> {
@@ -129,11 +137,181 @@ impl<'a> GenesisAnalyzer<'a> {
     }
 
     /// Analyze the target with optional flags (e.g., `include_diff`)
-    #[allow(clippy::too_many_lines, clippy::missing_panics_doc)]
     pub fn analyze_with_options(
         &self,
         target: &Target,
         include_diff: bool,
+    ) -> Result<LineageDossier, String> {
+        self.analyze_with_config(target, include_diff, None, &[])
+    }
+
+    /// Format PR or MR reference with correct platform sigil (# for GitHub/Bitbucket, ! for GitLab)
+    pub fn format_pr_reference(&self, number: u64) -> String {
+        let is_gitlab = self
+            .repo
+            .get_remote_info()
+            .is_some_and(|r| r.platform == PlatformKind::GitLab);
+        if is_gitlab {
+            format!("!{number}")
+        } else {
+            format!("#{number}")
+        }
+    }
+
+    /// Fast analysis specifically tuned for directory-level audits
+    /// Skips expensive line evolution DAG walk (git log -L) and companion test lookups
+    #[allow(clippy::too_many_lines)]
+    pub fn analyze_for_audit(
+        &self,
+        target: &Target,
+        custom_ignore_revs_file: Option<&Path>,
+        ignore_revs: &[String],
+    ) -> Result<LineageDossier, String> {
+        let start_line = target.start_line.unwrap_or(1);
+        let end_line = target.end_line.unwrap_or(start_line);
+
+        // 1. Initial porcelain blame: get both genesis blame (-w -C -C -M) and HEAD blame
+        let (genesis_entries, head_entries) = self.repo.blame_lines_with_head_options(
+            &target.path,
+            start_line,
+            end_line,
+            custom_ignore_revs_file,
+            ignore_revs,
+        )?;
+
+        if genesis_entries.is_empty() {
+            return Err("No blame information available for specified lines".to_string());
+        }
+
+        // 2. Multi-Origin Dissection
+        let mut origin_slices = self.dissect_origins(&genesis_entries, &head_entries);
+
+        let mut distinct_genesis_shas: Vec<String> = origin_slices
+            .iter()
+            .map(|s| s.genesis_sha.clone())
+            .collect();
+        distinct_genesis_shas.sort();
+        distinct_genesis_shas.dedup();
+        let is_multi_origin = distinct_genesis_shas.len() > 1;
+
+        // 3. Fast Genesis & Intent resolution (skipping git log -L line evolution)
+        let (final_genesis, intent_summary, confidence, pr_ref, pr_details, rejected_prs) =
+            if is_multi_origin {
+                let oldest_origin = self.find_oldest_origin_commit(&origin_slices);
+                if let Some(oldest) = oldest_origin {
+                    let remote_info = self.repo.get_remote_info();
+                    let mut pr_ref = Self::extract_pr_reference(&oldest.subject, &oldest.body);
+                    if pr_ref.is_none() {
+                        for s in &origin_slices {
+                            if let Some(ref r) = s.pr_reference {
+                                pr_ref = Some(r.clone());
+                                break;
+                            }
+                        }
+                    }
+                    let (pr_details, rejected_prs) =
+                        resolve_remote_context_fast(&self.repo.root, remote_info.as_ref(), &oldest);
+
+                    if let Some(ref pr) = pr_details {
+                        if pr_ref.is_none() {
+                            pr_ref = Some(self.format_pr_reference(pr.number));
+                        }
+                    }
+
+                    for s in &mut origin_slices {
+                        if s.genesis_sha == oldest.sha && s.pr_reference.is_none() {
+                            s.pr_reference.clone_from(&pr_ref);
+                        }
+                    }
+
+                    let (intent, conf) =
+                        Self::evaluate_intent_and_confidence(&oldest, pr_details.as_ref(), false);
+
+                    (Some(oldest), intent, conf, pr_ref, pr_details, rejected_prs)
+                } else {
+                    let summary = "Multi-origin block: unable to resolve origins".to_string();
+                    (None, summary, Confidence::Low, None, None, Vec::new())
+                }
+            } else {
+                let single_genesis_sha = &origin_slices[0].genesis_sha;
+                let single_genesis_commit = self.repo.get_commit(single_genesis_sha).ok();
+
+                if let Some(commit) = single_genesis_commit {
+                    let remote_info = self.repo.get_remote_info();
+                    let mut pr_ref = Self::extract_pr_reference(&commit.subject, &commit.body);
+                    let (pr_details, rejected_prs) =
+                        resolve_remote_context_fast(&self.repo.root, remote_info.as_ref(), &commit);
+
+                    if let Some(ref pr) = pr_details {
+                        if pr_ref.is_none() {
+                            pr_ref = Some(self.format_pr_reference(pr.number));
+                        }
+                    }
+
+                    for s in &mut origin_slices {
+                        if s.pr_reference.is_none() {
+                            s.pr_reference.clone_from(&pr_ref);
+                        }
+                    }
+
+                    let (intent, conf) =
+                        Self::evaluate_intent_and_confidence(&commit, pr_details.as_ref(), false);
+
+                    (Some(commit), intent, conf, pr_ref, pr_details, rejected_prs)
+                } else {
+                    (
+                        None,
+                        "Initial commit".to_string(),
+                        Confidence::Low,
+                        None,
+                        None,
+                        Vec::new(),
+                    )
+                }
+            };
+
+        let enrichment_status = if pr_details.is_some() {
+            "enriched".to_string()
+        } else if pr_ref.is_some() {
+            "trailer_resolved".to_string()
+        } else if self.repo.get_remote_info().is_some() {
+            "no_matching_pr".to_string()
+        } else {
+            "offline".to_string()
+        };
+
+        Ok(LineageDossier {
+            file_path: target.path.display().to_string(),
+            line_range: format!("{start_line}-{end_line}"),
+            code_snippet: String::new(),
+            snippet_accordion: None,
+            is_multi_origin,
+            origins: origin_slices,
+            genesis_commit: final_genesis,
+            pr_reference: pr_ref,
+            pr_details,
+            intent_summary,
+            confidence,
+            confidence_docs: "https://nayansrivastav.github.io/cynn/#confidence-tiers".to_string(),
+            fallback_used: false,
+            enrichment_status,
+            evidence: Vec::new(),
+            related_tests: Vec::new(),
+            evolution: Vec::new(),
+            rejected_prs,
+            genesis_diff: None,
+            ignored_revs_file: None,
+        })
+    }
+
+    /// Analyze the target with full configuration (diff, ignore-revs-file, ignore-revs)
+    #[allow(clippy::too_many_lines, clippy::missing_panics_doc)]
+    pub fn analyze_with_config(
+        &self,
+        target: &Target,
+        include_diff: bool,
+        custom_ignore_revs_file: Option<&Path>,
+        ignore_revs: &[String],
     ) -> Result<LineageDossier, String> {
         let (start_line, end_line, function_resolved) = if let Some(ref func) = target.function_name
         {
@@ -147,9 +325,13 @@ impl<'a> GenesisAnalyzer<'a> {
         };
 
         // 1. Initial porcelain blame: get both genesis blame (-w -C -C -M) and HEAD blame
-        let (genesis_entries, head_entries) =
-            self.repo
-                .blame_lines_with_head(&target.path, start_line, end_line)?;
+        let (genesis_entries, head_entries) = self.repo.blame_lines_with_head_options(
+            &target.path,
+            start_line,
+            end_line,
+            custom_ignore_revs_file,
+            ignore_revs,
+        )?;
 
         if genesis_entries.is_empty() {
             return Err("No blame information available for specified lines".to_string());
@@ -203,6 +385,8 @@ impl<'a> GenesisAnalyzer<'a> {
                 summary: first.summary,
                 history_resolved: first.history_resolved,
                 fallback_used: first.fallback_used,
+                pr_reference: first.pr_reference,
+                is_copy: first.is_copy,
             }];
         }
 
@@ -232,42 +416,93 @@ impl<'a> GenesisAnalyzer<'a> {
         // 5. Context Enrichment & Origin Attribution
         let (final_genesis, intent_summary, confidence, pr_ref, pr_details, rejected_prs) =
             if is_multi_origin {
-                let any_substantive = origin_slices.iter().any(|s| {
-                    if let Ok(c) = self.repo.get_commit(&s.genesis_sha) {
-                        Self::extract_substantive_commit_body(&c.body).is_some()
-                    } else {
-                        false
+                let oldest_origin = genesis_commit
+                    .clone()
+                    .or_else(|| self.find_oldest_origin_commit(&origin_slices));
+
+                if let Some(oldest) = oldest_origin {
+                    let remote_info = self.repo.get_remote_info();
+                    let mut pr_ref = Self::extract_pr_reference(&oldest.subject, &oldest.body);
+                    let (mut pr_details, mut rejected_prs) =
+                        resolve_remote_context(&self.repo.root, remote_info.as_ref(), &oldest);
+
+                    if pr_details.is_none() {
+                        for m in milestones
+                            .iter()
+                            .rev()
+                            .filter(|m| m.commit_sha != oldest.sha)
+                            .take(3)
+                        {
+                            if let Ok(m_commit) = self.repo.get_commit(&m.commit_sha) {
+                                let (details, rejs) = resolve_remote_context(
+                                    &self.repo.root,
+                                    remote_info.as_ref(),
+                                    &m_commit,
+                                );
+                                for r in rejs {
+                                    if !rejected_prs.contains(&r) {
+                                        rejected_prs.push(r);
+                                    }
+                                }
+                                if let Some(details) = details {
+                                    if pr_ref.is_none() {
+                                        pr_ref = Some(format!("#{}", details.number));
+                                    }
+                                    pr_details = Some(details);
+                                    break;
+                                }
+                            }
+                        }
                     }
-                });
 
-                let conf = if fallback_used {
-                    Confidence::Low
-                } else if any_substantive {
-                    Confidence::Medium
-                } else {
-                    Confidence::Low
-                };
+                    if pr_ref.is_none() {
+                        for s in &origin_slices {
+                            if let Some(ref r) = s.pr_reference {
+                                pr_ref = Some(r.clone());
+                                break;
+                            }
+                        }
+                    }
 
-                let fallback_note = if fallback_used {
-                    "; unverified fallback used for one or more slices"
+                    if let Some(ref pr) = pr_details {
+                        if pr_ref.is_none() {
+                            pr_ref = Some(self.format_pr_reference(pr.number));
+                        }
+                    }
+
+                    for s in &mut origin_slices {
+                        if s.genesis_sha == oldest.sha && s.pr_reference.is_none() {
+                            s.pr_reference.clone_from(&pr_ref);
+                        }
+                    }
+
+                    // Populate pr_reference for all other distinct origin slices in multi-origin blocks
+                    for s in &mut origin_slices {
+                        if s.pr_reference.is_none() {
+                            if let Ok(c) = self.repo.get_commit(&s.genesis_sha) {
+                                let (details, _) = resolve_remote_context(
+                                    &self.repo.root,
+                                    remote_info.as_ref(),
+                                    &c,
+                                );
+                                if let Some(pr) = details {
+                                    s.pr_reference = Some(self.format_pr_reference(pr.number));
+                                }
+                            }
+                        }
+                    }
+
+                    let (intent, conf) = Self::evaluate_intent_and_confidence(
+                        &oldest,
+                        pr_details.as_ref(),
+                        fallback_used,
+                    );
+
+                    (Some(oldest), intent, conf, pr_ref, pr_details, rejected_prs)
                 } else {
-                    ""
-                };
-                let distinct_count = distinct_genesis_shas.len();
-                let commit_str = if distinct_count == 1 {
-                    "1 distinct introducing commit".to_string()
-                } else {
-                    format!("{distinct_count} distinct introducing commits")
-                };
-                let slice_str = if origin_slices.len() == 1 {
-                    "1 slice".to_string()
-                } else {
-                    format!("{} slices", origin_slices.len())
-                };
-                let summary = format!(
-                "Multi-origin block ({commit_str} across {slice_str}{fallback_note}). Inspect individual origin slices for slice-level genesis and rationale."
-            );
-                (None, summary, conf, None, None, Vec::new())
+                    let summary = "Multi-origin block: unable to resolve origins".to_string();
+                    (None, summary, Confidence::Low, None, None, Vec::new())
+                }
             } else {
                 let remote_info = self.repo.get_remote_info();
                 let single_genesis_commit =
@@ -303,7 +538,7 @@ impl<'a> GenesisAnalyzer<'a> {
                             }
                             if let Some(details) = details {
                                 if pr_ref.is_none() {
-                                    pr_ref = Some(format!("#{}", details.number));
+                                    pr_ref = Some(self.format_pr_reference(details.number));
                                 }
                                 pr_details = Some(details);
                                 break;
@@ -314,7 +549,13 @@ impl<'a> GenesisAnalyzer<'a> {
 
                 if let Some(ref pr) = pr_details {
                     if pr_ref.is_none() {
-                        pr_ref = Some(format!("#{}", pr.number));
+                        pr_ref = Some(self.format_pr_reference(pr.number));
+                    }
+                }
+
+                for s in &mut origin_slices {
+                    if s.pr_reference.is_none() {
+                        s.pr_reference.clone_from(&pr_ref);
                     }
                 }
 
@@ -338,7 +579,7 @@ impl<'a> GenesisAnalyzer<'a> {
         let related_tests = find_related_tests(&self.repo.root, &target.path);
 
         // 7. Assemble Structured Evidence Model
-        let evidence = Self::assemble_evidence(
+        let mut evidence = Self::assemble_evidence(
             final_genesis.as_ref(),
             &origin_slices,
             pr_details.as_ref(),
@@ -400,6 +641,36 @@ impl<'a> GenesisAnalyzer<'a> {
             format!("{start_line}-{end_line}")
         };
 
+        let detected_ignore_file = self.repo.find_ignore_revs_file(custom_ignore_revs_file);
+        let ignored_revs_file = detected_ignore_file
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string());
+
+        if let Some(ref ignore_file) = detected_ignore_file {
+            let file_name = ignore_file
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy();
+            evidence.push(EvidenceItem {
+                category: "code_provenance".to_string(),
+                evidence_type: "blame_ignore_revs".to_string(),
+                source: format!("git blame (--ignore-revs-file {file_name})"),
+                author: None,
+                url: None,
+                excerpt: format!("Filtered formatting revisions using {file_name}"),
+            });
+        }
+        if !ignore_revs.is_empty() {
+            evidence.push(EvidenceItem {
+                category: "code_provenance".to_string(),
+                evidence_type: "blame_ignore_rev".to_string(),
+                source: "git blame (--ignore-rev)".to_string(),
+                author: None,
+                url: None,
+                excerpt: format!("Explicitly ignored {} revision(s)", ignore_revs.join(", ")),
+            });
+        }
+
         Ok(LineageDossier {
             file_path: target.path.display().to_string(),
             line_range,
@@ -420,6 +691,7 @@ impl<'a> GenesisAnalyzer<'a> {
             snippet_accordion,
             genesis_diff,
             rejected_prs,
+            ignored_revs_file,
         })
     }
 
@@ -433,11 +705,27 @@ impl<'a> GenesisAnalyzer<'a> {
             return Vec::new();
         }
 
+        let is_entry_copy = |genesis_entry: &crate::git::BlameEntry,
+                             head_entry: Option<&crate::git::BlameEntry>|
+         -> bool {
+            if let Some(h) = head_entry {
+                if !h.filename.is_empty() && !genesis_entry.filename.is_empty() {
+                    return h.filename != genesis_entry.filename;
+                }
+            }
+            !head_entries.iter().any(|h| {
+                h.sha == genesis_entry.sha
+                    || h.sha.starts_with(&genesis_entry.sha)
+                    || genesis_entry.sha.starts_with(&h.sha)
+            })
+        };
+
         let mut raw_slices: Vec<OriginSlice> = Vec::new();
         let mut group_start = genesis_entries[0].final_line;
         let mut group_end = genesis_entries[0].final_line;
         let mut current_genesis_sha = genesis_entries[0].sha.clone();
         let mut current_blames: Vec<String> = Vec::new();
+        let mut current_is_copy = is_entry_copy(&genesis_entries[0], head_entries.first());
 
         if let Some(h) = head_entries.first() {
             current_blames.push(h.sha.clone());
@@ -446,8 +734,8 @@ impl<'a> GenesisAnalyzer<'a> {
         }
 
         for (i, entry) in genesis_entries.iter().enumerate().skip(1) {
-            let head_sha = head_entries
-                .get(i)
+            let head_entry = head_entries.get(i);
+            let head_sha = head_entry
                 .map(|h| h.sha.clone())
                 .unwrap_or_else(|| entry.sha.clone());
 
@@ -462,6 +750,7 @@ impl<'a> GenesisAnalyzer<'a> {
                     group_end,
                     &current_genesis_sha,
                     &current_blames,
+                    current_is_copy,
                 );
                 raw_slices.push(slice);
 
@@ -469,6 +758,7 @@ impl<'a> GenesisAnalyzer<'a> {
                 group_end = entry.final_line;
                 current_genesis_sha.clone_from(&entry.sha);
                 current_blames = vec![head_sha];
+                current_is_copy = is_entry_copy(entry, head_entry);
             }
         }
 
@@ -477,6 +767,7 @@ impl<'a> GenesisAnalyzer<'a> {
             group_end,
             &current_genesis_sha,
             &current_blames,
+            current_is_copy,
         );
         raw_slices.push(slice);
 
@@ -489,6 +780,7 @@ impl<'a> GenesisAnalyzer<'a> {
         end: usize,
         genesis_sha: &str,
         blame_commits: &[String],
+        is_copy: bool,
     ) -> OriginSlice {
         let commit = self
             .repo
@@ -517,6 +809,8 @@ impl<'a> GenesisAnalyzer<'a> {
             primary_blame.clone()
         };
 
+        let pr_reference = Self::extract_pr_reference(&commit.subject, &commit.body);
+
         OriginSlice {
             line_start: start,
             line_end: end,
@@ -530,6 +824,8 @@ impl<'a> GenesisAnalyzer<'a> {
             summary: commit.subject,
             history_resolved: true,
             fallback_used: false,
+            pr_reference,
+            is_copy,
         }
     }
 
@@ -549,9 +845,10 @@ impl<'a> GenesisAnalyzer<'a> {
             .ok();
 
         if is_multi_origin {
-            // For multi-origin blocks: no single commit in the aggregate timeline is the sole genesis;
-            // individual origin slices are authoritative.
-            let milestones = if let Some(history) = commits_history {
+            let oldest_commit = self.find_oldest_origin_commit(origin_slices);
+            let oldest_sha = oldest_commit.as_ref().map(|c| c.sha.clone());
+
+            let mut milestones = if let Some(history) = commits_history {
                 // Find the oldest commit in history that is referenced by any origin slice
                 let last_slice_idx = history.iter().rposition(|c| {
                     origin_slices.iter().any(|s| {
@@ -571,6 +868,11 @@ impl<'a> GenesisAnalyzer<'a> {
                     .into_iter()
                     .map(|commit| {
                         let pr_ref = Self::extract_pr_reference(&commit.subject, &commit.body);
+                        let is_genesis = oldest_sha.as_ref().is_some_and(|s| {
+                            s == &commit.sha
+                                || commit.sha.starts_with(s)
+                                || s.starts_with(&commit.sha)
+                        });
                         EvolutionMilestone {
                             date: commit.author_date,
                             commit_sha: commit.sha,
@@ -578,7 +880,7 @@ impl<'a> GenesisAnalyzer<'a> {
                             author: commit.author_name,
                             summary: commit.subject,
                             pr_reference: pr_ref,
-                            is_genesis: false,
+                            is_genesis,
                             history_resolved: true,
                             fallback_used: false,
                         }
@@ -587,7 +889,26 @@ impl<'a> GenesisAnalyzer<'a> {
             } else {
                 Vec::new()
             };
-            return Ok((None, milestones, false));
+
+            if let Some(ref oldest) = oldest_commit {
+                let has_genesis = milestones.iter().any(|m| m.is_genesis);
+                if !has_genesis {
+                    let pr_ref = Self::extract_pr_reference(&oldest.subject, &oldest.body);
+                    milestones.push(EvolutionMilestone {
+                        date: oldest.author_date.clone(),
+                        commit_sha: oldest.sha.clone(),
+                        short_sha: oldest.short_sha.clone(),
+                        author: oldest.author_name.clone(),
+                        summary: oldest.subject.clone(),
+                        pr_reference: pr_ref,
+                        is_genesis: true,
+                        history_resolved: true,
+                        fallback_used: false,
+                    });
+                }
+            }
+
+            return Ok((oldest_commit, milestones, false));
         }
 
         // Single-origin block: Walk history to find earliest genesis milestone
@@ -896,16 +1217,26 @@ impl<'a> GenesisAnalyzer<'a> {
                     excerpt: commit.body.clone(),
                 });
             }
-        } else {
+        }
+
+        if origins.len() > 1 {
             // For multi-origin blocks, include each slice introducing commit
             for slice in origins {
+                let note = if slice.is_copy {
+                    format!(
+                        "commit {}: {} (copied from elsewhere)",
+                        slice.short_sha, slice.summary
+                    )
+                } else {
+                    format!("commit {}: {}", slice.short_sha, slice.summary)
+                };
                 evidence.push(EvidenceItem {
                     category: "code_provenance".to_string(),
                     evidence_type: "slice_origin".to_string(),
                     source: format!("lines {}-{}", slice.line_start, slice.line_end),
                     author: Some(slice.author.clone()),
                     url: None,
-                    excerpt: format!("commit {}: {}", slice.short_sha, slice.summary),
+                    excerpt: note,
                 });
             }
         }
@@ -924,18 +1255,123 @@ impl<'a> GenesisAnalyzer<'a> {
         evidence
     }
 
-    /// Extract PR reference number if present in commit messages
+    /// Extract PR or MR reference number if present in commit messages (e.g. #123, !123)
     fn extract_pr_reference(subject: &str, body: &str) -> Option<String> {
         let full_text = format!("{subject}\n{body}");
         for word in full_text.split_whitespace() {
-            let clean = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '#');
-            if let Some(num_str) = clean.strip_prefix('#') {
-                if num_str.chars().all(|c| c.is_ascii_digit()) && !num_str.is_empty() {
-                    return Some(format!("#{num_str}"));
+            let clean = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '#' && c != '!');
+            if let Some(pos) = clean.find('#') {
+                let rest = &clean[pos + 1..];
+                let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                if !digits.is_empty() {
+                    return Some(format!("#{digits}"));
+                }
+            } else if let Some(pos) = clean.find('!') {
+                let rest = &clean[pos + 1..];
+                let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                if !digits.is_empty() {
+                    return Some(format!("!{digits}"));
                 }
             }
         }
         None
+    }
+
+    /// Identify the oldest introducing commit among origin slices by commit author timestamp
+    fn find_oldest_origin_commit(&self, origin_slices: &[OriginSlice]) -> Option<CommitInfo> {
+        if origin_slices.is_empty() {
+            return None;
+        }
+
+        // Exclude copy-detected origins from winning the oldest-origin choice when in-file origins exist.
+        // A copied logging idiom or boilerplate from another file must not win the oldest-origin choice.
+        let in_file_slices: Vec<&OriginSlice> =
+            origin_slices.iter().filter(|s| !s.is_copy).collect();
+
+        let candidate_slices: &[&OriginSlice] = if in_file_slices.is_empty() {
+            &origin_slices.iter().collect::<Vec<_>>()
+        } else {
+            &in_file_slices
+        };
+
+        let mut distinct_shas: Vec<String> = Vec::new();
+        for s in candidate_slices {
+            if !distinct_shas.contains(&s.genesis_sha) {
+                distinct_shas.push(s.genesis_sha.clone());
+            }
+        }
+
+        if distinct_shas.len() == 1 {
+            return self.repo.get_commit(&distinct_shas[0]).ok();
+        }
+
+        // Query author timestamps as primary chronological guide and fallback for divergent branches
+        let mut sha_timestamps = std::collections::HashMap::new();
+        let mut cmd = Command::new("git");
+        cmd.args(["show", "-s", "--format=%H %at"]);
+        for sha in &distinct_shas {
+            cmd.arg(sha);
+        }
+        cmd.current_dir(&self.repo.root);
+        if let Ok(output) = cmd.output() {
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                for line in stdout.lines() {
+                    let mut parts = line.split_whitespace();
+                    if let (Some(sha), Some(ts_str)) = (parts.next(), parts.next()) {
+                        if let Ok(ts) = ts_str.parse::<i64>() {
+                            sha_timestamps.insert(sha.to_string(), ts);
+                        }
+                    }
+                }
+            }
+        }
+
+        let get_ts = |sha: &str| -> i64 {
+            sha_timestamps
+                .iter()
+                .find_map(|(s, t)| {
+                    if s.starts_with(sha) || sha.starts_with(s) {
+                        Some(*t)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(i64::MAX)
+        };
+
+        // Sort candidate SHAs by author timestamp ascending so the oldest author timestamp comes first
+        distinct_shas.sort_by_key(|sha| get_ts(sha));
+
+        // Fast helper to test if commit A is an ancestor of commit B
+        let is_ancestor = |a: &str, b: &str| -> bool {
+            Command::new("git")
+                .args(["merge-base", "--is-ancestor", a, b])
+                .current_dir(&self.repo.root)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        };
+
+        let mut best_sha = &distinct_shas[0];
+        for candidate in &distinct_shas[1..] {
+            let ts_cand = get_ts(candidate);
+            let ts_best = get_ts(best_sha);
+
+            // If candidate was authored > 24 hours after best_sha, candidate cannot be an
+            // ancestor of best_sha in the git DAG, and best_sha wins on timestamp tie-break.
+            if ts_cand > ts_best + 86_400 {
+                continue;
+            }
+
+            if is_ancestor(candidate, best_sha)
+                || (ts_cand < ts_best && !is_ancestor(best_sha, candidate))
+            {
+                best_sha = candidate;
+            }
+        }
+
+        self.repo.get_commit(best_sha).ok()
     }
 }
 

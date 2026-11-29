@@ -1,9 +1,11 @@
 use crate::{
+    audit::{render_audit_ansi, render_audit_json, run_audit},
     core::{GenesisAnalyzer, Target},
     git::GitRepo,
-    output::{render_ansi, render_json, render_markdown},
+    mcp::run_stdio_server,
+    output::{render_ansi, render_json, render_markdown, strip_ansi},
 };
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use std::path::Path;
 
 #[derive(Parser, Debug)]
@@ -31,51 +33,137 @@ CONFIDENCE TIERS & VERIFICATION:\n  \
 • Reference: https://nayansrivastav.github.io/cynn/#confidence-tiers\n\n\
 AGENT FORENSIC ENGINE:\n  \
 • Separates objective historical facts (introducing commit, blame, citations) from inferred intent.\n  \
+• Model Context Protocol (MCP) server stdio adapter for Cursor, Claude, and Cline (`cynn --mcp`).\n  \
 • Outputs structured, hallucination-resistant JSON schema for autonomous coding agents.\n  \
 • Multi-origin dissection traces each sub-slice of a block to its exact introducing commit."
 )]
 pub struct Cli {
     /// Target file and line or function (e.g., path/to/file.rs:42, file.rs:40-60, file.rs:functionName, or -L :func:file)
     #[arg(value_name = "TARGET")]
-    pub target: String,
+    pub target: Option<String>,
+
+    /// Run as a Model Context Protocol (MCP) stdio server for AI coding agents
+    #[arg(long, global = true)]
+    pub mcp: bool,
 
     /// Working directory / repository root path (defaults to current directory)
-    #[arg(short = 'C', long = "repo", value_name = "PATH")]
+    #[arg(short = 'C', long = "repo", value_name = "PATH", global = true)]
     pub repo: Option<std::path::PathBuf>,
 
     /// Output clean GitHub-flavored Markdown
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub md: bool,
 
     /// Output structured JSON for AI agents and tooling
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub json: bool,
+
+    /// Disable ANSI colored output
+    #[arg(long = "no-color", global = true)]
+    pub no_color: bool,
 
     /// Include the unified diff patch from the introducing genesis commit
     #[arg(short = 'p', long = "diff")]
     pub diff: bool,
+
+    /// Ignore revisions listed in file (defaults to auto-detecting .git-blame-ignore-revs)
+    #[arg(long, value_name = "FILE", global = true)]
+    pub ignore_revs_file: Option<std::path::PathBuf>,
+
+    /// Ignore specific revision during blame traversal
+    #[arg(long, value_name = "REV", global = true)]
+    pub ignore_rev: Vec<String>,
+
+    #[command(subcommand)]
+    pub command: Option<Commands>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Commands {
+    /// Audit a file or directory for dormant legacy code, unrecorded rationale, and risk hot spots
+    Audit {
+        /// File or directory path to audit (defaults to current directory)
+        #[arg(value_name = "PATH", default_value = ".")]
+        path: std::path::PathBuf,
+
+        /// Output structured JSON for AI agents and tooling
+        #[arg(long)]
+        json: bool,
+
+        /// Minimum dormancy in months to flag as dormant legacy (default: 24)
+        #[arg(long, default_value_t = 24)]
+        min_dormant_months: u32,
+    },
+    /// Run as a Model Context Protocol (MCP) stdio server for AI coding agents
+    Mcp,
 }
 
 pub fn run_cli() -> anyhow::Result<()> {
     let args = Cli::parse();
+    let use_no_color = args.no_color || std::env::var("NO_COLOR").is_ok();
 
-    // 1. Parse target
-    let target: Target = args
-        .target
+    // 1. Handle MCP mode via flag --mcp or subcommand 'cynn mcp'
+    if args.mcp || matches!(args.command, Some(Commands::Mcp)) {
+        run_stdio_server().map_err(|e| anyhow::anyhow!("MCP server error: {e}"))?;
+        return Ok(());
+    }
+
+    // 2. Handle Audit subcommand
+    if let Some(Commands::Audit {
+        path,
+        json,
+        min_dormant_months,
+    }) = args.command
+    {
+        let repo_path = args.repo.as_deref().unwrap_or(Path::new("."));
+        let repo = GitRepo::discover(repo_path).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let report = run_audit(
+            &repo,
+            &path,
+            min_dormant_months,
+            args.ignore_revs_file.as_deref(),
+            &args.ignore_rev,
+        )
+        .map_err(|e| anyhow::anyhow!("Audit failed: {e}"))?;
+
+        if json || args.json {
+            let json_out = render_audit_json(&report).map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("{json_out}");
+        } else {
+            let raw_ansi = render_audit_ansi(&report);
+            let final_output = if use_no_color {
+                strip_ansi(&raw_ansi)
+            } else {
+                raw_ansi
+            };
+            print!("{final_output}");
+        }
+        return Ok(());
+    }
+
+    // 3. Otherwise, target is required for standard lineage query
+    let Some(target_str) = args.target else {
+        eprintln!("Error: Target file & line required (e.g. 'cynn src/main.rs:1'). Run 'cynn --help' for usage.");
+        std::process::exit(1);
+    };
+
+    let target: Target = target_str
         .parse()
         .map_err(|e| anyhow::anyhow!("Invalid target '{e}'"))?;
 
-    // 2. Discover Git repository
     let repo_path = args.repo.as_deref().unwrap_or(Path::new("."));
     let repo = GitRepo::discover(repo_path).map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    // 3. Analyze genesis provenance
     let analyzer = GenesisAnalyzer::new(&repo);
     let dossier = analyzer
-        .analyze_with_options(&target, args.diff)
+        .analyze_with_config(
+            &target,
+            args.diff,
+            args.ignore_revs_file.as_deref(),
+            &args.ignore_rev,
+        )
         .map_err(|e| anyhow::anyhow!("Analysis failed: {e}"))?;
 
-    // 4. Render output based on flags
     if args.json {
         let json_out = render_json(&dossier).map_err(|e| anyhow::anyhow!("{e}"))?;
         println!("{json_out}");
@@ -83,8 +171,13 @@ pub fn run_cli() -> anyhow::Result<()> {
         let md_out = render_markdown(&dossier);
         println!("{md_out}");
     } else {
-        let ansi_out = render_ansi(&dossier);
-        print!("{ansi_out}");
+        let raw_ansi = render_ansi(&dossier);
+        let final_output = if use_no_color {
+            strip_ansi(&raw_ansi)
+        } else {
+            raw_ansi
+        };
+        print!("{final_output}");
     }
 
     Ok(())

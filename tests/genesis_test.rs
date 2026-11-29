@@ -84,6 +84,7 @@ fn test_genesis_analyzer_on_fixture_repo() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn test_evolution_milestones_and_multi_origin_block() {
     let dir = tempdir().expect("Failed to create tempdir");
     let repo_path = dir.path();
@@ -180,12 +181,14 @@ fn test_evolution_milestones_and_multi_origin_block() {
         .analyze(&target_range)
         .expect("Analysis failed for range");
 
-    // Multi-origin block: genesis_commit is None (origins are authoritative)
+    // Multi-origin block: reports oldest introducing genesis commit
     assert!(dossier_range.is_multi_origin);
     assert!(
-        dossier_range.genesis_commit.is_none(),
-        "Mixed-origin block must not assign an ambiguous single genesis commit"
+        dossier_range.genesis_commit.is_some(),
+        "Multi-origin block should report oldest introducing genesis commit"
     );
+    let gc = dossier_range.genesis_commit.as_ref().unwrap();
+    assert_eq!(gc.subject, "feat: add max limit (#2)");
     assert_eq!(dossier_range.origins.len(), 2);
     assert_eq!(dossier_range.origins[0].line_start, 2);
     assert_eq!(dossier_range.origins[0].line_end, 2);
@@ -193,7 +196,7 @@ fn test_evolution_milestones_and_multi_origin_block() {
     assert_eq!(dossier_range.origins[1].line_end, 3);
     assert!(dossier_range.origins[1].summary.contains("add max limit"));
 
-    // Multi-origin block must NOT mark any milestone in aggregate timeline as sole genesis
+    // Multi-origin block marks the introducing commit in evolution timeline
     let multi_genesis_markers: Vec<_> = dossier_range
         .evolution
         .iter()
@@ -201,11 +204,11 @@ fn test_evolution_milestones_and_multi_origin_block() {
         .collect();
     assert_eq!(
         multi_genesis_markers.len(),
-        0,
-        "Multi-origin evolution timeline must have zero aggregate genesis markers"
+        1,
+        "Multi-origin evolution timeline must have the introducing genesis marker"
     );
-    // Multi-origin block with subject-only commits correctly evaluates to Low confidence
-    assert_eq!(dossier_range.confidence, Confidence::Low);
+    assert_eq!(multi_genesis_markers[0].summary, "feat: add max limit (#2)");
+    assert_eq!(dossier_range.pr_reference.as_deref(), Some("#2"));
     assert!(!dossier_range.fallback_used);
 }
 
@@ -895,8 +898,12 @@ fn test_distinct_line_origins_not_overwritten_by_older_history() {
         "Lines 3-5 were introduced by two distinct commits (COLL-4109 and COLL-3200)"
     );
     assert!(
-        dossier.genesis_commit.is_none(),
-        "Multi-origin block must have no aggregate genesis commit"
+        dossier.genesis_commit.is_some(),
+        "Multi-origin block should report oldest introducing genesis commit"
+    );
+    assert_eq!(
+        dossier.genesis_commit.as_ref().unwrap().subject,
+        "feature/COLL-3200: handle jira sync"
     );
 
     assert_eq!(dossier.origins.len(), 2);
@@ -919,4 +926,1105 @@ fn test_distinct_line_origins_not_overwritten_by_older_history() {
             "COLL-3031 must NOT be attributed to lines it never created"
         );
     }
+}
+
+#[test]
+fn test_git_blame_ignore_revs() {
+    let dir = tempdir().unwrap();
+    let repo_path = dir.path();
+
+    let run = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo_path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git command failed: {:?}\nstderr: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    };
+
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.name", "Original Author"]);
+    run(&["config", "user.email", "orig@example.com"]);
+
+    // 1. Original commit introducing logic
+    let file = repo_path.join("calc.rs");
+    fs::write(&file, "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n").unwrap();
+    run(&["add", "calc.rs"]);
+    run(&["commit", "-m", "feat: implement add logic (#10)"]);
+
+    // 2. Churn / formatting commit by a bot
+    run(&["config", "user.name", "Formatting Bot"]);
+    run(&["config", "user.email", "bot@example.com"]);
+    fs::write(
+        &file,
+        "// Automated Prettier Format\npub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n",
+    )
+    .unwrap();
+    run(&["add", "calc.rs"]);
+    run(&[
+        "commit",
+        "-m",
+        "style: format entire codebase with prettier",
+    ]);
+    let c2_sha = run(&["rev-parse", "HEAD"]);
+
+    // Create .git-blame-ignore-revs containing formatting commit
+    let ignore_file = repo_path.join(".git-blame-ignore-revs");
+    fs::write(&ignore_file, format!("# Formatting commit\n{c2_sha}\n")).unwrap();
+
+    let repo = GitRepo::discover(repo_path).expect("Failed to discover repo");
+    let analyzer = GenesisAnalyzer::new(&repo);
+    let target = Target {
+        path: "calc.rs".into(),
+        start_line: Some(2),
+        end_line: Some(4),
+        function_name: None,
+    };
+
+    // Analyze with ignore revs
+    let dossier = analyzer.analyze(&target).expect("Analysis failed");
+
+    // The introducing commit MUST be Original Author, NOT Formatting Bot
+    assert_eq!(
+        dossier.genesis_commit.as_ref().unwrap().author_name,
+        "Original Author"
+    );
+    assert!(dossier.ignored_revs_file.is_some());
+    assert!(dossier
+        .evidence
+        .iter()
+        .any(|e| e.source.contains("--ignore-revs-file")));
+}
+
+#[test]
+fn test_git_blame_ignore_short_shas() {
+    let dir = tempdir().expect("Failed to create tempdir");
+    let repo_path = dir.path();
+
+    let run = |args: &[&str]| -> String {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(repo_path)
+            .output()
+            .expect("Failed to run git command");
+        assert!(output.status.success(), "Git command failed: {args:?}");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    };
+
+    run(&["init"]);
+    run(&["config", "user.name", "Original Dev"]);
+    run(&["config", "user.email", "dev@example.com"]);
+
+    let file = repo_path.join("service.rs");
+    fs::write(&file, "pub fn run() {\n    println!(\"ok\");\n}\n").unwrap();
+    run(&["add", "service.rs"]);
+    run(&["commit", "-m", "feat: create service"]);
+
+    // Commit 2: Reformatting with short SHA
+    run(&["config", "user.name", "Robot Formatter"]);
+    fs::write(
+        &file,
+        "// Reformat\npub fn run() {\n    println!(\"ok\");\n}\n",
+    )
+    .unwrap();
+    run(&["add", "service.rs"]);
+    run(&["commit", "-m", "style: reformat"]);
+    let full_sha = run(&["rev-parse", "HEAD"]);
+    let short_sha = &full_sha[..7];
+
+    // Write SHORT SHA (7 chars) to .git-blame-ignore-revs
+    let ignore_file = repo_path.join(".git-blame-ignore-revs");
+    fs::write(&ignore_file, format!("# Comment\n{short_sha}\n")).unwrap();
+
+    let repo = GitRepo::discover(repo_path).expect("Failed to discover repo");
+    let analyzer = GenesisAnalyzer::new(&repo);
+    let target = Target {
+        path: "service.rs".into(),
+        start_line: Some(2),
+        end_line: Some(3),
+        function_name: None,
+    };
+
+    // Analyze: should NOT fail with "fatal: invalid object name"
+    let dossier = analyzer
+        .analyze(&target)
+        .expect("Analysis failed with short SHA in ignore file");
+    assert_eq!(
+        dossier.genesis_commit.as_ref().unwrap().author_name,
+        "Original Dev"
+    );
+
+    // Also test explicit CLI ignore-rev with short SHA
+    let dossier_cli = analyzer
+        .analyze_with_config(&target, false, None, &[short_sha.to_string()])
+        .expect("Analysis failed with short SHA in --ignore-rev");
+    assert_eq!(
+        dossier_cli.genesis_commit.as_ref().unwrap().author_name,
+        "Original Dev"
+    );
+}
+
+#[test]
+fn test_strip_ansi() {
+    let colored = "\x1b[1m\x1b[31mError:\x1b[0m \x1b[32mSuccess\x1b[0m";
+    assert_eq!(cynn::output::strip_ansi(colored), "Error: Success");
+}
+
+#[test]
+fn test_audit_dormancy_and_ignore_revs() {
+    let dir = tempdir().expect("Failed to create tempdir");
+    let repo_path = dir.path();
+
+    let run_env = |args: &[&str], envs: &[(&str, &str)]| -> String {
+        let mut cmd = Command::new("git");
+        cmd.args(args).current_dir(repo_path);
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let output = cmd.output().expect("Failed to run git command");
+        assert!(output.status.success(), "Git command failed: {args:?}");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    };
+
+    run_env(&["init"], &[]);
+    run_env(&["config", "user.name", "Test Dev"], &[]);
+    run_env(&["config", "user.email", "dev@example.com"], &[]);
+
+    // 1. Commit old file 48 months ago
+    fs::write(
+        repo_path.join("OldService.java"),
+        "package com.example;\npublic class OldService {}\n",
+    )
+    .unwrap();
+    run_env(&["add", "OldService.java"], &[]);
+    run_env(
+        &["commit", "-m", "feat: create old service"],
+        &[
+            ("GIT_AUTHOR_DATE", "2022-10-01T12:00:00Z"),
+            ("GIT_COMMITTER_DATE", "2022-10-01T12:00:00Z"),
+        ],
+    );
+
+    // 2. Commit active file today (recent)
+    fs::write(
+        repo_path.join("ActiveService.java"),
+        "package com.example;\npublic class ActiveService {}\n",
+    )
+    .unwrap();
+    run_env(&["add", "ActiveService.java"], &[]);
+    run_env(&["commit", "-m", "feat: create active service"], &[]);
+
+    let repo = GitRepo::discover(repo_path).expect("Failed to discover repo");
+
+    // Audit with default 24 months dormancy
+    let report = cynn::audit::run_audit(&repo, std::path::Path::new("."), 24, None, &[])
+        .expect("Audit failed");
+
+    assert_eq!(report.scanned_files, 2);
+
+    let old_item = report
+        .items
+        .iter()
+        .find(|i| i.file_path.contains("OldService"))
+        .expect("OldService missing");
+    let active_item = report
+        .items
+        .iter()
+        .find(|i| i.file_path.contains("ActiveService"))
+        .expect("ActiveService missing");
+
+    // Old file MUST be dormant (>24 months)
+    assert!(old_item.is_dormant);
+    assert!(old_item.age_months >= 24);
+
+    // Active file MUST NOT be dormant (0-1 month)
+    assert!(!active_item.is_dormant);
+    assert_eq!(active_item.age_months, 0);
+
+    // High threshold (100 months) clears dormant flag for old file
+    let report_100 = cynn::audit::run_audit(&repo, std::path::Path::new("."), 100, None, &[])
+        .expect("Audit failed");
+    assert_eq!(report_100.dormant_count, 0);
+}
+
+#[test]
+fn test_git_blame_ignore_unknown_shas() {
+    let dir = tempdir().expect("Failed to create tempdir");
+    let repo_path = dir.path();
+
+    let run = |args: &[&str]| -> String {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(repo_path)
+            .output()
+            .expect("Failed to run git command");
+        assert!(output.status.success(), "Git command failed: {args:?}");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    };
+
+    run(&["init"]);
+    run(&["config", "user.name", "Original Dev"]);
+    run(&["config", "user.email", "dev@example.com"]);
+
+    // Commit 1: Initial feature
+    let file = repo_path.join("calc.rs");
+    fs::write(&file, "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n").unwrap();
+    run(&["add", "calc.rs"]);
+    run(&["commit", "-m", "feat: create calc service"]);
+
+    // Commit 2: Reformatting
+    run(&["config", "user.name", "Robot Formatter"]);
+    fs::write(
+        &file,
+        "// Reformat header\npub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n",
+    )
+    .unwrap();
+    run(&["add", "calc.rs"]);
+    run(&["commit", "-m", "style: reformat"]);
+    let full_sha = run(&["rev-parse", "HEAD"]);
+    let short_sha = &full_sha[..7];
+
+    // Write file with unknown short SHAs, unknown 40-char SHA, and valid short SHA
+    let ignore_file = repo_path.join(".git-blame-ignore-revs");
+    fs::write(
+        &ignore_file,
+        format!(
+            "# Comment line\ndeadbeef # squashed away short sha\n0123456789abcdef0123456789abcdef01234567\n{short_sha}\ncafebabe\n"
+        ),
+    )
+    .unwrap();
+
+    let repo = GitRepo::discover(repo_path).expect("Failed to discover repo");
+    let analyzer = GenesisAnalyzer::new(&repo);
+    let target = Target {
+        path: "calc.rs".into(),
+        start_line: Some(2),
+        end_line: Some(3),
+        function_name: None,
+    };
+
+    // Analyze: should skip deadbeef, 01234..., and cafebabe, expanding short_sha
+    // and successfully resolving to "Original Dev" without crashing
+    let dossier = analyzer
+        .analyze(&target)
+        .expect("Analysis failed with unknown SHAs in ignore file");
+    assert_eq!(
+        dossier.genesis_commit.as_ref().unwrap().author_name,
+        "Original Dev"
+    );
+
+    // Also test CLI ignore-rev with unknown SHA alongside valid short SHA
+    let dossier_cli = analyzer
+        .analyze_with_config(
+            &target,
+            false,
+            None,
+            &["deadbeef".to_string(), short_sha.to_string()],
+        )
+        .expect("Analysis failed with unknown SHA in --ignore-rev");
+    assert_eq!(
+        dossier_cli.genesis_commit.as_ref().unwrap().author_name,
+        "Original Dev"
+    );
+
+    // Also test when ignore file has ONLY unknown SHAs
+    fs::write(&ignore_file, "deadbeef\ncafebabe\n").unwrap();
+    let dossier_only_unknown = analyzer
+        .analyze(&target)
+        .expect("Analysis failed when ignore file only has unknown SHAs");
+    // Since only unknown SHAs were present, they were skipped and analysis completed without crashing
+    assert!(dossier_only_unknown.genesis_commit.is_some());
+}
+
+#[test]
+fn test_multi_origin_function_reports_oldest_origin_mr() {
+    let dir = tempdir().expect("Failed to create tempdir");
+    let repo_path = dir.path();
+
+    let run = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo_path)
+            .output()
+            .expect("Failed to execute git command");
+        assert!(
+            output.status.success(),
+            "Git command {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+
+    run(&["init"]);
+    run(&["config", "user.name", "Test Author"]);
+    run(&["config", "user.email", "author@example.com"]);
+
+    let service_file = repo_path.join("MessageSyncHistoryCleanupService.java");
+
+    // Commit 1: Introduce cleanup method (lines 1-7) with GitLab MR trailer !1075
+    fs::write(
+        &service_file,
+        "public class MessageSyncHistoryCleanupService {\n    public void cleanup() {\n        logger.info(\"Starting cleanup\");\n        syncRepo.deleteOld();\n        metrics.record();\n    }\n}\n",
+    )
+    .unwrap();
+    run(&["add", "MessageSyncHistoryCleanupService.java"]);
+    run(&[
+        "commit",
+        "-m",
+        "COLL-7221: Clean up message sync history\n\nSee merge request !1075\nDetailed review rationale here.",
+    ]);
+
+    // Commit 2: Modify the logger line (line 3)
+    fs::write(
+        &service_file,
+        "public class MessageSyncHistoryCleanupService {\n    public void cleanup() {\n        logger.info(\"Starting message cleanup v2\");\n        syncRepo.deleteOld();\n        metrics.record();\n    }\n}\n",
+    )
+    .unwrap();
+    run(&["add", "MessageSyncHistoryCleanupService.java"]);
+    run(&["commit", "-m", "chore: tweak logging output"]);
+
+    let repo = GitRepo::discover(repo_path).expect("Failed to discover repo");
+    let analyzer = GenesisAnalyzer::new(&repo);
+
+    // Target the full method cleanup (lines 2-6)
+    let target = Target {
+        path: "MessageSyncHistoryCleanupService.java".into(),
+        start_line: Some(2),
+        end_line: Some(6),
+        function_name: None,
+    };
+
+    let dossier = analyzer
+        .analyze(&target)
+        .expect("Analysis failed for cleanup method");
+
+    assert!(
+        dossier.is_multi_origin,
+        "cleanup method spans multiple commits"
+    );
+    assert!(
+        dossier.genesis_commit.is_some(),
+        "Must report oldest introducing origin commit"
+    );
+    let genesis = dossier.genesis_commit.as_ref().unwrap();
+    assert!(
+        genesis.subject.contains("COLL-7221"),
+        "Genesis commit must be the introducing commit COLL-7221"
+    );
+
+    assert_eq!(
+        dossier.pr_reference.as_deref(),
+        Some("!1075"),
+        "Must report the MR of the oldest introducing origin"
+    );
+
+    // Check that introducing slice has the MR reference
+    let introducing_slice = dossier
+        .origins
+        .iter()
+        .find(|s| s.genesis_sha == genesis.sha)
+        .expect("Must find introducing slice");
+    assert_eq!(introducing_slice.pr_reference.as_deref(), Some("!1075"));
+
+    // Evolution timeline has genesis marker on introducing commit
+    let genesis_milestones: Vec<_> = dossier.evolution.iter().filter(|m| m.is_genesis).collect();
+    assert_eq!(genesis_milestones.len(), 1);
+    assert!(genesis_milestones[0].summary.contains("COLL-7221"));
+}
+
+#[test]
+fn test_copy_detected_origins_do_not_win_oldest_origin() {
+    let dir = tempdir().expect("Failed to create tempdir");
+    let repo_path = dir.path();
+
+    let run = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo_path)
+            .output()
+            .expect("Failed to execute git command");
+        assert!(
+            output.status.success(),
+            "Git command {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+
+    run(&["init"]);
+    run(&["config", "user.name", "Test Author"]);
+    run(&["config", "user.email", "author@example.com"]);
+
+    // 2022: OldService.java with 40 lines of logging boilerplate
+    let boiler: Vec<String> = (0..40)
+        .map(|i| {
+            format!("        log.info(SimpleMapMessage.create(\"disc_event_key_{i}\", \"val\"));")
+        })
+        .collect();
+    let mut lines_old = vec![
+        "public class OldService {".to_string(),
+        "    public void oldMethod() {".to_string(),
+    ];
+    lines_old.extend(boiler.clone());
+    lines_old.push("    }".to_string());
+    lines_old.push("}".to_string());
+
+    let old_file = repo_path.join("OldService.java");
+    fs::write(&old_file, lines_old.join("\n") + "\n").unwrap();
+    run(&["add", "OldService.java"]);
+    run(&["commit", "-m", "DISC-1863: legacy service (#381)"]);
+
+    // 2026: MessageSyncHistoryCleanupService.java introduces cleanup method,
+    // copying the logging boilerplate from OldService.java
+    let mut lines_new = vec![
+        "public class MessageSyncHistoryCleanupService {".to_string(),
+        "    public void cleanup() {".to_string(),
+        "        repo.deleteOld();".to_string(),
+    ];
+    lines_new.extend(boiler);
+    lines_new.push("        metrics.record();".to_string());
+    lines_new.push("    }".to_string());
+    lines_new.push("}".to_string());
+
+    let cleanup_file = repo_path.join("MessageSyncHistoryCleanupService.java");
+    fs::write(&cleanup_file, lines_new.join("\n") + "\n").unwrap();
+    run(&["add", "MessageSyncHistoryCleanupService.java"]);
+    run(&[
+        "commit",
+        "-m",
+        "COLL-7221: Clean up message sync history\n\nSee merge request !1075\nTechnical rationale.",
+    ]);
+
+    // Later: minor modification to line 3
+    lines_new[2] = "        repo.deleteOldV2();".to_string();
+    fs::write(&cleanup_file, lines_new.join("\n") + "\n").unwrap();
+    run(&["add", "MessageSyncHistoryCleanupService.java"]);
+    run(&["commit", "-m", "chore: update deleteOld"]);
+
+    let repo = GitRepo::discover(repo_path).expect("Failed to discover repo");
+    let analyzer = GenesisAnalyzer::new(&repo);
+
+    // Query cleanup method (lines 2 to 45)
+    let target = Target {
+        path: "MessageSyncHistoryCleanupService.java".into(),
+        start_line: Some(2),
+        end_line: Some(45),
+        function_name: None,
+    };
+
+    let dossier = analyzer
+        .analyze(&target)
+        .expect("Analysis failed for cleanup method");
+
+    assert!(
+        dossier.is_multi_origin,
+        "cleanup method spans multiple commits"
+    );
+    assert!(
+        dossier.genesis_commit.is_some(),
+        "Must report introducing genesis commit"
+    );
+
+    let genesis = dossier.genesis_commit.as_ref().unwrap();
+    // CRITICAL: The headline genesis must be COLL-7221 (2026, MR !1075), NOT DISC-1863 (2022, MR #381)!
+    assert!(
+        genesis.subject.contains("COLL-7221"),
+        "Genesis commit must be the in-file method introducing commit COLL-7221, got: {}",
+        genesis.subject
+    );
+    assert_eq!(
+        dossier.pr_reference.as_deref(),
+        Some("!1075"),
+        "Headline PR reference must be !1075, not the copied logging origin #381"
+    );
+
+    // Verify that the copied boilerplate slice is detected as is_copy = true
+    let copy_slice = dossier.origins.iter().find(|s| s.is_copy);
+    assert!(
+        copy_slice.is_some(),
+        "Must detect the copied logging boilerplate slice as is_copy"
+    );
+    assert!(copy_slice.unwrap().summary.contains("DISC-1863"));
+
+    // Verify in-file slices are not marked as copy
+    let in_file_slice = dossier.origins.iter().find(|s| !s.is_copy);
+    assert!(in_file_slice.is_some());
+}
+
+#[test]
+fn test_origin_slice_pr_reference_populated_in_single_and_multi_origin() {
+    let dir = tempdir().expect("Failed to create tempdir");
+    let repo_path = dir.path();
+
+    let run = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo_path)
+            .output()
+            .expect("Failed to run git command");
+        assert!(output.status.success(), "Git command failed: {args:?}");
+    };
+
+    run(&["init"]);
+    run(&["config", "user.name", "Test User"]);
+    run(&["config", "user.email", "test@example.com"]);
+
+    // Commit with GitLab trailer
+    fs::write(
+        repo_path.join("SingleService.java"),
+        "public class SingleService {\n    public void doWork() {}\n}\n",
+    )
+    .unwrap();
+    run(&["add", "SingleService.java"]);
+    run(&[
+        "commit",
+        "-m",
+        "Merge branch 'feat/work' into 'main'\n\nSee merge request !500",
+    ]);
+
+    let repo = GitRepo::discover(repo_path).expect("Failed to discover repo");
+    let analyzer = GenesisAnalyzer::new(&repo);
+
+    let target_single = Target {
+        path: repo_path.join("SingleService.java"),
+        start_line: Some(1),
+        end_line: Some(3),
+        function_name: None,
+    };
+
+    let dossier_single = analyzer
+        .analyze(&target_single)
+        .expect("Analysis failed for single-origin");
+
+    assert_eq!(dossier_single.pr_reference.as_deref(), Some("!500"));
+    assert_eq!(dossier_single.origins.len(), 1);
+    // Crucial check: origin_slices[0].pr_reference must match dossier.pr_reference!
+    assert_eq!(
+        dossier_single.origins[0].pr_reference.as_deref(),
+        Some("!500"),
+        "Single-origin slice must have pr_reference populated matching dossier"
+    );
+
+    // Audit analysis must also populate origin slice pr_reference
+    let audit_dossier = analyzer
+        .analyze_for_audit(&target_single, None, &[])
+        .expect("Audit analysis failed");
+    assert_eq!(audit_dossier.pr_reference.as_deref(), Some("!500"));
+    assert_eq!(
+        audit_dossier.origins[0].pr_reference.as_deref(),
+        Some("!500"),
+        "Audit dossier slice must also have pr_reference populated"
+    );
+}
+
+#[test]
+fn test_audit_risk_rules_and_low_confidence_classification() {
+    let dir = tempdir().expect("Failed to create tempdir");
+    let repo_path = dir.path();
+
+    let run = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo_path)
+            .output()
+            .expect("Failed to run git command");
+        assert!(output.status.success(), "Git command failed: {args:?}");
+    };
+
+    run(&["init"]);
+    run(&["config", "user.name", "Test User"]);
+    run(&["config", "user.email", "test@example.com"]);
+
+    // 1. File with single-line commit subject only -> Confidence::Low -> Medium risk
+    fs::write(
+        repo_path.join("RecentLowConf.java"),
+        "public class RecentLowConf {}\n",
+    )
+    .unwrap();
+    run(&["add", "RecentLowConf.java"]);
+    run(&["commit", "-m", "fix: adjust timing"]);
+
+    // 2. File with zero rationale -> Confidence::None -> High risk
+    fs::write(
+        repo_path.join("ZeroRationale.java"),
+        "public class ZeroRationale {}\n",
+    )
+    .unwrap();
+    run(&["add", "ZeroRationale.java"]);
+    run(&["commit", "--allow-empty-message", "-m", ""]);
+
+    let repo = GitRepo::discover(repo_path).expect("Failed to discover repo");
+    let report = cynn::audit::run_audit(&repo, std::path::Path::new("."), 24, None, &[])
+        .expect("Audit failed");
+
+    let low_conf_item = report
+        .items
+        .iter()
+        .find(|i| i.file_path.contains("RecentLowConf"))
+        .expect("RecentLowConf missing");
+
+    assert_eq!(low_conf_item.confidence, cynn::core::Confidence::Low);
+    assert_eq!(
+        low_conf_item.risk_tier,
+        cynn::audit::AuditRiskTier::Medium,
+        "Recent file with Confidence::Low must be Medium risk, not High"
+    );
+    assert!(
+        low_conf_item
+            .risk_reasons
+            .iter()
+            .any(|r| r.contains("Low rationale depth")),
+        "Must include low rationale depth risk reason"
+    );
+
+    let zero_rat_item = report
+        .items
+        .iter()
+        .find(|i| i.file_path.contains("ZeroRationale"))
+        .expect("ZeroRationale missing");
+
+    assert_eq!(zero_rat_item.confidence, cynn::core::Confidence::None);
+    assert_eq!(
+        zero_rat_item.risk_tier,
+        cynn::audit::AuditRiskTier::High,
+        "File with zero rationale must be High risk"
+    );
+    assert!(
+        zero_rat_item
+            .risk_reasons
+            .iter()
+            .any(|r| r.contains("No PR, issue, or substantive commit rationale")),
+        "Must include no rationale recorded risk reason"
+    );
+}
+
+#[test]
+fn test_disk_backed_enrich_cache_persistence() {
+    let dir = tempdir().expect("Failed to create tempdir");
+    let repo_path = dir.path();
+
+    let run = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo_path)
+            .output()
+            .expect("Failed to run git command");
+        assert!(output.status.success(), "Git command failed: {args:?}");
+    };
+
+    run(&["init"]);
+    run(&["config", "user.name", "Test User"]);
+    run(&["config", "user.email", "test@example.com"]);
+
+    fs::write(
+        repo_path.join("CachedService.java"),
+        "public class CachedService {}\n",
+    )
+    .unwrap();
+    run(&["add", "CachedService.java"]);
+    run(&["commit", "-m", "feat: cached service (#999)"]);
+
+    let repo = GitRepo::discover(repo_path).expect("Failed to discover repo");
+    let analyzer = GenesisAnalyzer::new(&repo);
+
+    let target = Target {
+        path: repo_path.join("CachedService.java"),
+        start_line: Some(1),
+        end_line: Some(1),
+        function_name: None,
+    };
+
+    let dossier = analyzer.analyze_for_audit(&target, None, &[]).unwrap();
+    assert_eq!(dossier.pr_reference.as_deref(), Some("#999"));
+
+    // Verify cache file was written into .git/cynn/enrich_cache.json
+    let cache_file = repo_path
+        .join(".git")
+        .join("cynn")
+        .join("enrich_cache.json");
+    assert!(
+        cache_file.exists(),
+        "Cache file must be persisted to .git/cynn/enrich_cache.json"
+    );
+
+    let content = fs::read_to_string(&cache_file).unwrap();
+    assert!(content.contains("999"), "Cache file must contain PR #999");
+}
+
+#[test]
+fn test_audit_output_order_is_stable_and_deterministic() {
+    let dir = tempdir().expect("Failed to create tempdir");
+    let repo_path = dir.path();
+
+    let run = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo_path)
+            .output()
+            .expect("Failed to run git command");
+        assert!(output.status.success(), "Git command failed: {args:?}");
+    };
+
+    run(&["init"]);
+    run(&["config", "user.name", "Test User"]);
+    run(&["config", "user.email", "test@example.com"]);
+
+    // Create 12 files across different letters
+    let filenames = [
+        "ZetaService.java",
+        "AlphaService.java",
+        "BetaService.java",
+        "GammaService.java",
+        "DeltaService.java",
+        "EpsilonService.java",
+        "ThetaService.java",
+        "IotaService.java",
+        "KappaService.java",
+        "LambdaService.java",
+        "MuService.java",
+        "NuService.java",
+    ];
+
+    for (i, name) in filenames.iter().enumerate() {
+        fs::write(repo_path.join(name), format!("public class {name} {{}}\n")).unwrap();
+        run(&["add", name]);
+        // Alternating commit rationale: even indices have subject (Medium risk), odd indices have zero rationale (High risk)
+        if i % 2 == 0 {
+            run(&["commit", "-m", &format!("feat: add {name}")]);
+        } else {
+            run(&["commit", "--allow-empty-message", "-m", ""]);
+        }
+    }
+
+    let repo = GitRepo::discover(repo_path).expect("Failed to discover repo");
+
+    // Run audit multiple times and ensure exact identical, stable ordering
+    let mut previous_order: Option<Vec<(cynn::audit::AuditRiskTier, String)>> = None;
+    for _ in 0..5 {
+        let report = cynn::audit::run_audit(&repo, std::path::Path::new("."), 24, None, &[])
+            .expect("Audit failed");
+
+        let current_order: Vec<_> = report
+            .items
+            .iter()
+            .map(|item| (item.risk_tier, item.file_path.clone()))
+            .collect();
+
+        // 1. Verify ordering: non-increasing risk tier, then ascending file path
+        for window in report.items.windows(2) {
+            let a = &window[0];
+            let b = &window[1];
+            assert!(
+                a.risk_tier >= b.risk_tier,
+                "Risk tiers must be sorted descending: {:?} vs {:?}",
+                a.risk_tier,
+                b.risk_tier
+            );
+            if a.risk_tier == b.risk_tier {
+                assert!(
+                    a.file_path <= b.file_path,
+                    "Within same risk tier, file paths must be sorted ascending: {} vs {}",
+                    a.file_path,
+                    b.file_path
+                );
+            }
+        }
+
+        // 2. Verify all runs match the exact same order
+        if let Some(ref prev) = previous_order {
+            assert_eq!(
+                prev, &current_order,
+                "Audit items output order must be strictly deterministic across runs"
+            );
+        } else {
+            previous_order = Some(current_order);
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn test_audit_intent_capped_at_200_chars_while_lineage_keeps_full_text() {
+    let dir = tempdir().expect("Failed to create tempdir");
+    let repo_path = dir.path();
+
+    let run = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(repo_path)
+            .output()
+            .expect("Failed to execute git command");
+        assert!(
+            output.status.success(),
+            "Git command {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+
+    run(&["init"]);
+    run(&["config", "user.name", "Compiler Dev"]);
+    run(&["config", "user.email", "dev@example.com"]);
+
+    // Create a 2KB multi-paragraph commit message (typical of large GitHub PR bodies like closure packing in apache/groovy)
+    let long_pr_body = "\
+Fix memory leak in closure packing mechanism (#3343)
+
+Paragraph 1: When closures are deeply nested inside dynamic dispatch loops, the closure
+packing engine retains strong references to surrounding outer scope variables.
+This leads to severe heap pressure and eventual OutOfMemoryError in long-running services.
+
+Paragraph 2: Detailed architecture overhaul:
+- Decouple variable lookup from activation records
+- Introduce weak reference handles for immutable enclosing primitives
+- Enforce cleanup pass during stack frame detachment
+- Add comprehensive regression benchmarks verifying garbage collection behavior.
+
+Paragraph 3: Extensive benchmark measurements show a 42% reduction in allocated heap space
+over 100,000 iterations without measurable overhead on invocation throughput.";
+
+    assert!(
+        long_pr_body.chars().count() > 600,
+        "Commit body must be large"
+    );
+
+    let file_path = repo_path.join("PackedClosure.java");
+    fs::write(
+        &file_path,
+        "public class PackedClosure {\n    public void pack() {}\n}\n",
+    )
+    .unwrap();
+    run(&["add", "PackedClosure.java"]);
+    run(&["commit", "-m", long_pr_body]);
+
+    let repo = GitRepo::discover(repo_path).expect("Failed to discover repo");
+    let analyzer = GenesisAnalyzer::new(&repo);
+
+    // 1. Audit check: intent MUST be capped at 200 characters and have single-line normalized whitespace
+    let audit_report = cynn::audit::run_audit(
+        &repo,
+        std::path::Path::new("PackedClosure.java"),
+        24,
+        None,
+        &[],
+    )
+    .expect("Audit failed");
+
+    assert_eq!(audit_report.items.len(), 1);
+    let audit_item = &audit_report.items[0];
+
+    assert!(
+        audit_item.intent.chars().count() <= 200,
+        "Audit intent must be capped at 200 chars, got length: {}",
+        audit_item.intent.chars().count()
+    );
+    assert!(
+        audit_item.intent.ends_with('…'),
+        "Truncated audit intent must end with an ellipsis '…', got: '{}'",
+        audit_item.intent
+    );
+    assert!(
+        !audit_item.intent.contains('\n') && !audit_item.intent.contains('\r'),
+        "Audit intent must have newlines normalized to single-line whitespace"
+    );
+    assert!(
+        audit_item
+            .intent
+            .starts_with("Paragraph 1: When closures are deeply nested"),
+        "Audit intent must retain substantive body content, got: '{}'",
+        audit_item.intent
+    );
+
+    // 2. Lineage check: cynn_lineage MUST retain the full, unabridged text!
+    let target = Target {
+        path: "PackedClosure.java".into(),
+        start_line: Some(1),
+        end_line: Some(3),
+        function_name: None,
+    };
+    let dossier = analyzer.analyze(&target).expect("Lineage analysis failed");
+
+    assert!(
+        dossier.intent_summary.chars().count() > 500,
+        "cynn_lineage must preserve full intent text (>500 chars), got: {}",
+        dossier.intent_summary.chars().count()
+    );
+    assert!(
+        dossier
+            .intent_summary
+            .contains("Paragraph 2: Detailed architecture overhaul"),
+        "cynn_lineage must retain detailed body paragraphs"
+    );
+
+    // 3. Helper unit check
+    let short_text = "feat: add simple check";
+    assert_eq!(
+        cynn::audit::truncate_intent(short_text, 200),
+        "feat: add simple check"
+    );
+
+    let multiline_short = "feat: add check\n\nwith extra details   and spaces\n";
+    assert_eq!(
+        cynn::audit::truncate_intent(multiline_short, 200),
+        "feat: add check with extra details and spaces"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn test_offline_trailers_all_platforms_and_generic_git() {
+    let dir = tempdir().expect("Failed to create tempdir");
+    let repo_path = dir.path();
+
+    let run = |args: &[&str]| {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(repo_path)
+            .status()
+            .expect("Failed to run git command");
+        assert!(status.success(), "Git command failed: {args:?}");
+    };
+
+    run(&["init"]);
+    run(&["config", "user.name", "Trailer Tester"]);
+    run(&["config", "user.email", "tester@example.com"]);
+
+    // Case 1: GitLab MR trailer '!1075'
+    fs::write(repo_path.join("gitlab.rs"), "pub fn gitlab_code() {}\n").unwrap();
+    run(&["add", "gitlab.rs"]);
+    run(&[
+        "commit",
+        "-m",
+        "COLL-7221: Clean up message sync history\n\nSee merge request !1075\nTechnical rationale.",
+    ]);
+
+    // Case 2: Bitbucket PR trailer 'Merged in ... (pull request #42)'
+    fs::write(
+        repo_path.join("bitbucket.rs"),
+        "pub fn bitbucket_code() {}\n",
+    )
+    .unwrap();
+    run(&["add", "bitbucket.rs"]);
+    run(&[
+        "commit",
+        "-m",
+        "Merged in feature-sync (pull request #42)\n\nSynchronize state across clusters\nFixes #101",
+    ]);
+
+    // Case 3: GitHub squash trailer '(#3343)'
+    fs::write(repo_path.join("github.rs"), "pub fn github_code() {}\n").unwrap();
+    run(&["add", "github.rs"]);
+    run(&[
+        "commit",
+        "-m",
+        "feat(core): closure packing overhaul (#3343)\n\nResolve memory leak during closure evaluation.",
+    ]);
+
+    // Case 4: Generic offline Git repository (no remote) with '#789' and linked issues
+    fs::write(repo_path.join("generic.rs"), "pub fn generic_code() {}\n").unwrap();
+    run(&["add", "generic.rs"]);
+    run(&[
+        "commit",
+        "-m",
+        "fix(cache): resolve cache invalidation race condition (#789)\n\nCloses #50 and fixes #51.",
+    ]);
+
+    // Case 5: Generic offline Git with GitLab-style '!999' without remote
+    fs::write(
+        repo_path.join("generic_gl.rs"),
+        "pub fn generic_gl_code() {}\n",
+    )
+    .unwrap();
+    run(&["add", "generic_gl.rs"]);
+    run(&[
+        "commit",
+        "-m",
+        "feat(audit): add offline trailer extraction\n\nSee merge request !999\nRationale.",
+    ]);
+
+    let repo = GitRepo::discover(repo_path).expect("Failed to discover repo");
+    let analyzer = GenesisAnalyzer::new(&repo);
+
+    // Verify Case 1: GitLab '!1075'
+    let dossier_gitlab = analyzer
+        .analyze(&Target {
+            path: "gitlab.rs".into(),
+            start_line: Some(1),
+            end_line: Some(1),
+            function_name: None,
+        })
+        .expect("GitLab analysis failed");
+    assert_eq!(dossier_gitlab.pr_reference.as_deref(), Some("!1075"));
+    assert!(dossier_gitlab.pr_details.is_some());
+    assert_eq!(dossier_gitlab.pr_details.as_ref().unwrap().number, 1075);
+
+    // Verify Case 2: Bitbucket '#42'
+    let dossier_bitbucket = analyzer
+        .analyze(&Target {
+            path: "bitbucket.rs".into(),
+            start_line: Some(1),
+            end_line: Some(1),
+            function_name: None,
+        })
+        .expect("Bitbucket analysis failed");
+    assert_eq!(dossier_bitbucket.pr_reference.as_deref(), Some("#42"));
+    assert!(dossier_bitbucket.pr_details.is_some());
+    let bb_pr = dossier_bitbucket.pr_details.as_ref().unwrap();
+    assert_eq!(bb_pr.number, 42);
+    assert!(bb_pr.linked_issues.contains(&"#101".to_string()));
+
+    // Verify Case 3: GitHub squash '(#3343)'
+    let dossier_github = analyzer
+        .analyze(&Target {
+            path: "github.rs".into(),
+            start_line: Some(1),
+            end_line: Some(1),
+            function_name: None,
+        })
+        .expect("GitHub analysis failed");
+    assert_eq!(dossier_github.pr_reference.as_deref(), Some("#3343"));
+    assert!(dossier_github.pr_details.is_some());
+    assert_eq!(dossier_github.pr_details.as_ref().unwrap().number, 3343);
+
+    // Verify Case 4: Generic '#789' with linked issues
+    let dossier_generic = analyzer
+        .analyze(&Target {
+            path: "generic.rs".into(),
+            start_line: Some(1),
+            end_line: Some(1),
+            function_name: None,
+        })
+        .expect("Generic analysis failed");
+    assert_eq!(dossier_generic.pr_reference.as_deref(), Some("#789"));
+    assert!(dossier_generic.pr_details.is_some());
+    let gen_pr = dossier_generic.pr_details.as_ref().unwrap();
+    assert_eq!(gen_pr.number, 789);
+    assert!(gen_pr.linked_issues.contains(&"#50".to_string()));
+    assert!(gen_pr.linked_issues.contains(&"#51".to_string()));
+
+    // Verify Case 5: Generic '!999'
+    let dossier_generic_gl = analyzer
+        .analyze(&Target {
+            path: "generic_gl.rs".into(),
+            start_line: Some(1),
+            end_line: Some(1),
+            function_name: None,
+        })
+        .expect("Generic GL analysis failed");
+    assert_eq!(dossier_generic_gl.pr_reference.as_deref(), Some("!999"));
+    assert!(dossier_generic_gl.pr_details.is_some());
+    assert_eq!(dossier_generic_gl.pr_details.as_ref().unwrap().number, 999);
+
+    // Verify audit on all files runs offline and captures all trailers with 0 missing rationale
+    let report = cynn::audit::run_audit(&repo, std::path::Path::new("."), 24, None, &[])
+        .expect("Audit failed");
+    assert_eq!(report.scanned_files, 5);
+    assert_eq!(report.dormant_count, 0);
+    assert_eq!(report.unrecorded_intent_count, 0);
 }

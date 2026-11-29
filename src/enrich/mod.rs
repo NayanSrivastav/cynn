@@ -6,5 +6,5 @@ pub mod provider;
 pub mod test_match;
 
 pub use github::{resolve_pr_for_commit, PrDetails};
-pub use provider::resolve_remote_context;
+pub use provider::{resolve_remote_context, resolve_remote_context_fast};
 pub use test_match::find_related_tests;

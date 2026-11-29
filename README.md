@@ -11,8 +11,7 @@
 <h3>The Codebase Archaeology CLI and Agent Forensic Primitive</h3>
 
 <p>
-  <strong>Don't just blame it, trace its cynn.</strong><br>
-  <em>Old English <strong>cynn</strong> (/kɪn/) — lineage, descent, ancestral origin.</em>
+  <strong>Don't just blame it, trace its cynn.</strong>
 </p>
 
 [![Crates.io](https://img.shields.io/crates/v/cynn.svg)](https://crates.io/crates/cynn)
@@ -22,11 +21,11 @@
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 
 [Quickstart](#quickstart) •
+[Audit Command](#codebase-audit) •
 [Why AI Agents Need cynn](#why-ai-agents-need-historical-provenance) •
 [Why Not `git blame`?](#why-not-git-blame) •
 [Features](#features) •
-[Architecture](#architecture) •
-[Agent Integration](#agent-integration--mcp-protocol) •
+[Agent & MCP Integration](#agent-integration--mcp-protocol) •
 [Contributing](#contributing)
 
 </div>
@@ -177,6 +176,7 @@ cargo install cynn
 
 ### Basic Commands
 
+#### Line & Function Lineage
 ```bash
 # Trace a specific line
 cynn src/billing/stripe_webhook.ts:88
@@ -193,11 +193,31 @@ cynn src/billing/stripe_webhook.ts:handleWebhook
 # Include the introducing unified diff patch directly
 cynn src/billing/stripe_webhook.ts:88 --diff
 
-# Export clean Markdown for PR reviews or discussions
-cynn src/billing/stripe_webhook.ts:88 --md
+# Skip mass reformatting or bot commits during blame traversal
+cynn src/billing/stripe_webhook.ts:88 --ignore-rev <sha> --ignore-revs-file .git-blame-ignore-revs
 
-# Machine-readable JSON output for AI agents
+# Export clean Markdown or machine-readable JSON for agents
+cynn src/billing/stripe_webhook.ts:88 --md
 cynn src/billing/stripe_webhook.ts:88 --json
+```
+
+#### Codebase Archaeology Audit
+Audit entire folders or modules for dormant legacy code, missing rationale, and risk hot spots:
+```bash
+# Audit a module or directory
+cynn audit application/src/main/java
+
+# Set custom dormancy threshold (default: 24 months) and output structured JSON
+cynn audit . --min-dormant-months 12 --json
+
+# Run audit while ignoring formatting revisions
+cynn audit src/ --ignore-rev <sha> --ignore-revs-file .git-blame-ignore-revs
+```
+
+#### Model Context Protocol (MCP) Server
+Launch `cynn` as a native MCP stdio server for autonomous coding agents (Claude Code, Cursor, Copilot, Cline):
+```bash
+cynn --mcp
 ```
 
 ---
@@ -240,7 +260,47 @@ For AI agents and human auditors, distinguishing hard verified historical eviden
 
 ## Agent Integration & MCP Protocol
 
-AI coding agents use the `--json` flag to retrieve deterministic, structured provenance before modifying code:
+`cynn` can be consumed by AI coding agents either as a persistent **Model Context Protocol (MCP)** stdio server or via direct CLI JSON execution (`--json`).
+
+### 1. Connecting via Model Context Protocol (MCP)
+
+Add `cynn` to your agent configuration:
+
+#### Claude Desktop / Claude Code (`claude_desktop_config.json` or `.mcp.json`):
+```json
+{
+  "mcpServers": {
+    "cynn": {
+      "command": "cynn",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+#### Cursor (`.cursor/mcp.json`):
+```json
+{
+  "mcpServers": {
+    "cynn": {
+      "command": "cynn",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+#### Registered MCP Tools
+* **`cynn_lineage`**: Reconstruct the true genesis commit, PR discussions, reviewer rationale, and confidence metrics for any line range or function before modifying legacy code.
+  * Parameters: `target` (required, e.g. `'src/main.rs:1-10'`, `'file.rs:42'`, `'file.rs:function_name'`), `repo` (optional), `diff` (optional bool), `ignore_revs` (optional array of SHAs), `ignore_revs_file` (optional path).
+* **`cynn_audit`**: Audit a file or directory for dormant legacy code, unrecorded rationale, and risk hot spots.
+  * Parameters: `path` (optional, default: `'.'`), `repo` (optional), `min_dormant_months` (optional integer, default: `24`), `ignore_revs` (optional array), `ignore_revs_file` (optional path).
+
+---
+
+### 2. Direct CLI JSON Execution
+
+AI coding agents can also invoke `cynn` directly with `--json` to retrieve structured provenance:
 
 ```bash
 cynn src/billing/stripe_webhook.ts:88 --json

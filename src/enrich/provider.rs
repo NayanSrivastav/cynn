@@ -12,12 +12,77 @@ use std::sync::Mutex;
 type RemoteCacheResult = (Option<PrDetails>, Vec<RejectedPrDecision>);
 static COMMIT_REMOTE_CACHE: Mutex<Option<HashMap<String, RemoteCacheResult>>> = Mutex::new(None);
 
+fn get_cache_path(repo_root: &Path) -> Option<std::path::PathBuf> {
+    let dot_git = repo_root.join(".git");
+    if dot_git.is_dir() {
+        Some(dot_git.join("cynn").join("enrich_cache.json"))
+    } else if dot_git.is_file() {
+        if let Ok(content) = std::fs::read_to_string(&dot_git) {
+            for line in content.lines() {
+                if let Some(rest) = line.strip_prefix("gitdir:") {
+                    let gitdir = std::path::PathBuf::from(rest.trim());
+                    let resolved = if gitdir.is_absolute() {
+                        gitdir
+                    } else {
+                        repo_root.join(gitdir)
+                    };
+                    return Some(resolved.join("cynn").join("enrich_cache.json"));
+                }
+            }
+        }
+        None
+    } else {
+        None
+    }
+}
+
+fn load_disk_cache(repo_root: &Path) -> HashMap<String, RemoteCacheResult> {
+    if let Some(path) = get_cache_path(repo_root) {
+        if let Ok(file) = std::fs::File::open(path) {
+            if let Ok(map) = serde_json::from_reader(file) {
+                return map;
+            }
+        }
+    }
+    HashMap::new()
+}
+
+fn save_disk_cache(repo_root: &Path, cache: &HashMap<String, RemoteCacheResult>) {
+    if let Some(path) = get_cache_path(repo_root) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(file) = std::fs::File::create(path) {
+            let _ = serde_json::to_writer(file, cache);
+        }
+    }
+}
+
 /// Resolve remote context (PR, MR, issues, discussions) across GitHub, GitLab, Bitbucket, and Generic Git.
 /// Supports both Direct HTTPS APIs with Token, local CLI sessions (gh/glab), and offline Git trailers.
 pub fn resolve_remote_context(
     repo_root: &Path,
     remote_info: Option<&RemoteInfo>,
     commit: &CommitInfo,
+) -> (Option<PrDetails>, Vec<RejectedPrDecision>) {
+    resolve_remote_context_impl(repo_root, remote_info, commit, true)
+}
+
+/// Fast remote context resolution for audit workflows: skips discussion/note scraping and
+/// checks commit trailers first to minimize latency and network overhead.
+pub fn resolve_remote_context_fast(
+    repo_root: &Path,
+    remote_info: Option<&RemoteInfo>,
+    commit: &CommitInfo,
+) -> (Option<PrDetails>, Vec<RejectedPrDecision>) {
+    resolve_remote_context_impl(repo_root, remote_info, commit, false)
+}
+
+fn resolve_remote_context_impl(
+    repo_root: &Path,
+    remote_info: Option<&RemoteInfo>,
+    commit: &CommitInfo,
+    fetch_discussions: bool,
 ) -> (Option<PrDetails>, Vec<RejectedPrDecision>) {
     let platform = remote_info
         .map(|r| r.platform)
@@ -27,11 +92,36 @@ pub fn resolve_remote_context(
     let owner_repo = remote_info.map(|r| r.owner_repo.as_str()).unwrap_or("");
     let cache_key = format!("{platform:?}:{host}:{owner_repo}:{}", commit.sha);
 
-    if let Ok(guard) = COMMIT_REMOTE_CACHE.lock() {
-        if let Some(map) = guard.as_ref() {
-            if let Some(cached) = map.get(&cache_key) {
-                return cached.clone();
+    if let Ok(mut guard) = COMMIT_REMOTE_CACHE.lock() {
+        let map = guard.get_or_insert_with(|| load_disk_cache(repo_root));
+        if let Some(cached) = map.get(&cache_key) {
+            return cached.clone();
+        }
+    }
+
+    // Fast trailer shortcut (for audit / fast mode): if commit message has trailer, resolve instantly without network
+    if !fetch_discussions {
+        let fast_trailer = match platform {
+            PlatformKind::GitLab => crate::enrich::gitlab::parse_gitlab_trailer(
+                remote_info,
+                &commit.subject,
+                &commit.body,
+            ),
+            PlatformKind::Bitbucket => crate::enrich::bitbucket::parse_bitbucket_trailer(
+                remote_info,
+                &commit.subject,
+                &commit.body,
+            ),
+            _ => resolve_generic_trailer(remote_info, commit),
+        };
+        if let Some(trailer_pr) = fast_trailer {
+            let res = (Some(trailer_pr), Vec::new());
+            if let Ok(mut guard) = COMMIT_REMOTE_CACHE.lock() {
+                let map = guard.get_or_insert_with(|| load_disk_cache(repo_root));
+                map.insert(cache_key, res.clone());
+                save_disk_cache(repo_root, map);
             }
+            return res;
         }
     }
 
@@ -47,6 +137,7 @@ pub fn resolve_remote_context(
                 &commit.subject,
                 &commit.body,
                 manual_token.as_deref(),
+                fetch_discussions,
             );
             if let Some(pr) = pr {
                 (Some(pr), rejected)
@@ -62,6 +153,7 @@ pub fn resolve_remote_context(
                 &commit.subject,
                 &commit.body,
                 manual_token.as_deref(),
+                fetch_discussions,
             );
             if let Some(mr) = mr {
                 (Some(mr), rejected)
@@ -77,6 +169,7 @@ pub fn resolve_remote_context(
                 &commit.subject,
                 &commit.body,
                 manual_token.as_deref(),
+                fetch_discussions,
             );
             if let Some(pr) = pr {
                 (Some(pr), rejected)
@@ -88,8 +181,9 @@ pub fn resolve_remote_context(
     };
 
     if let Ok(mut guard) = COMMIT_REMOTE_CACHE.lock() {
-        let map = guard.get_or_insert_with(HashMap::new);
+        let map = guard.get_or_insert_with(|| load_disk_cache(repo_root));
         map.insert(cache_key, res.clone());
+        save_disk_cache(repo_root, map);
     }
 
     res
@@ -127,6 +221,13 @@ fn check_or_prompt_token(remote_info: Option<&RemoteInfo>) -> Option<String> {
     }
 }
 
+static PROMPT_DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Explicitly disable interactive token prompt (used by audit, MCP, and batch workflows)
+pub fn disable_interactive_prompt() {
+    PROMPT_DISABLED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
 fn get_cached_or_prompt(platform: &str, env_var: &str, repo_name: &str) -> Option<String> {
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -148,8 +249,12 @@ fn get_cached_or_prompt(platform: &str, env_var: &str, repo_name: &str) -> Optio
 }
 
 fn prompt_interactive_token(platform_name: &str, env_var: &str, repo_name: &str) -> Option<String> {
-    if cfg!(test)
+    if PROMPT_DISABLED.load(std::sync::atomic::Ordering::SeqCst)
+        || cfg!(test)
         || std::env::var("CARGO").is_ok()
+        || std::env::var("CYNN_MCP").is_ok()
+        || std::env::var("CI").is_ok()
+        || std::env::var("NONINTERACTIVE").is_ok()
         || !std::io::stdin().is_terminal()
         || repo_name.is_empty()
     {

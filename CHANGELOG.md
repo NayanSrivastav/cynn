@@ -10,11 +10,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Planned
-- **v0.3.0**: Model Context Protocol (MCP) server stdio adapter (`--mcp`).
 - **v0.3.0**: Jira REST API (`JIRA_BASE_URL` + `JIRA_API_TOKEN`) and Linear API (`LINEAR_API_KEY`) connectors.
 - **v0.3.0**: Tree-sitter AST & symbol-aware tracking for methods, classes, and syntax blocks.
-- **v0.4.0**: Native `.git-blame-ignore-revs` and `git config blame.ignoreRevsFile` support.
-- **v0.4.0**: Codebase archaeology audit command (`cynn audit <dir>`).
+
+---
+
+## [0.2.5] - 2026-11-29
+
+### Added
+- **Codebase Archaeology Audit (`cynn audit`)**: Recursively audits files and directories for dormant legacy code, unrecorded rationale, high-churn multi-origin compositions, and unverified DAGs. Classifies risks into deterministic tiers (`Critical`, `High`, `Medium`, `Low`) with deterministic sorting (risk tier descending, file path ascending).
+- **Model Context Protocol (MCP) stdio Adapter (`cynn --mcp`)**: Native JSON-RPC stdio server compliant with the Model Context Protocol for Claude Code, Cursor, GitHub Copilot, and Cline. Exposes `cynn_lineage` and `cynn_audit` tools with structured parameters.
+- **Ignore Revisions Integration**: Full support for `--ignore-rev <sha>`, `--ignore-revs-file <file>`, automatic detection of `.git-blame-ignore-revs`, and Git config `blame.ignoreRevsFile`. Includes automatic short-SHA expansion and graceful skipping of unknown/rebased commits.
+- **Universal Offline Trailer Resolution**: Sub-millisecond trailer resolution for GitLab (`See merge request !123`), Bitbucket (`Merged in ... (pull request #123)`), GitHub squash merges (`(#123)`), and air-gapped repositories with zero network dependencies.
+- **Persistent Disk Caching**: Fast disk-backed cache at `.git/cynn/enrich_cache.json` eliminating redundant network lookups across runs.
+
+### Fixed
+- **Audit Intent Truncation**: Capped audit item `intent` at $\le 200$ characters with single-line whitespace normalization in `cynn audit` and MCP `cynn_audit`, while keeping full multi-paragraph descriptions in `cynn_lineage`.
+- **Multi-Origin Ancestry Optimization**: Pre-sorts candidate origin SHAs chronologically and skips redundant `git merge-base --is-ancestor` child process spawns, accelerating multi-origin audits by up to 5x.
+- **GitLab MR Sigil Normalization**: Standardized GitLab MR references to `!` sigil (e.g. `!1075`) across both CLI and JSON output schemas.
+- **Multi-Origin Function Provenance**: When querying multi-origin methods and ranges, reports the introducing commit and MR reference of the oldest origin rather than dropping PR citations.
 
 ---
 

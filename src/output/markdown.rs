@@ -65,6 +65,8 @@ pub fn render_markdown(dossier: &LineageDossier) -> String {
         for slice in &dossier.origins {
             let status = if slice.fallback_used {
                 "Fallback Blame (Unverified)"
+            } else if slice.is_copy {
+                "Copied from Elsewhere"
             } else if slice.history_resolved {
                 "Resolved"
             } else {
@@ -81,8 +83,13 @@ pub fn render_markdown(dossier: &LineageDossier) -> String {
                     .collect();
                 blame_note = format!(" *(HEAD blame: `{}`)*", short_blames.join("`, `"));
             }
+            let pr_tag = slice
+                .pr_reference
+                .as_deref()
+                .map(|p| format!(" `[{p}]`"))
+                .unwrap_or_default();
             out.push_str(&format!(
-                "- **Lines {}-{}** [{status}]: [`{}`]{blame_note} by {} ({}) — *{}*\n",
+                "- **Lines {}-{}** [{status}]: [`{}`]{pr_tag}{blame_note} by {} ({}) — *{}*\n",
                 slice.line_start,
                 slice.line_end,
                 slice.short_sha,
@@ -100,7 +107,12 @@ pub fn render_markdown(dossier: &LineageDossier) -> String {
         } else {
             ""
         };
-        out.push_str(&format!("#### Genesis (Origin Commit){fallback_note}\n"));
+        let title = if dossier.is_multi_origin {
+            "#### Genesis (Introducing Commit - Oldest Origin)"
+        } else {
+            "#### Genesis (Origin Commit)"
+        };
+        out.push_str(&format!("{title}{fallback_note}\n"));
         out.push_str(&format!(
             "- **Commit:** `{}` ({})\n",
             genesis.short_sha, genesis.author_date
@@ -170,6 +182,9 @@ pub fn render_markdown(dossier: &LineageDossier) -> String {
         "- **Evidence Confidence:** [{}]({})\n",
         dossier.confidence, dossier.confidence_docs
     ));
+    if let Some(ref ign) = dossier.ignored_revs_file {
+        out.push_str(&format!("- **Ignored Revs File:** `{ign}`\n"));
+    }
     if !dossier.rejected_prs.is_empty() {
         for rej in &dossier.rejected_prs {
             out.push_str(&format!("- **Audit Trail:** {}\n", rej.audit_message()));

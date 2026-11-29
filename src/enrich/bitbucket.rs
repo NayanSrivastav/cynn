@@ -65,6 +65,7 @@ pub fn fetch_bitbucket_pr_api(
     commit_sha: &str,
     commit_subject: &str,
     commit_body: &str,
+    fetch_discussions: bool,
 ) -> (Option<PrDetails>, Vec<RejectedPrDecision>) {
     let auth_header = if token.starts_with("Basic ") || token.starts_with("Bearer ") {
         token.to_string()
@@ -164,31 +165,33 @@ pub fn fetch_bitbucket_pr_api(
 
     let mut reviewer_highlights = Vec::new();
 
-    // Fetch comments
-    let comments_url = format!(
-        "https://api.bitbucket.org/2.0/repositories/{owner_repo}/pullrequests/{id}/comments"
-    );
-    if let Ok(mut com_res) = ureq::get(&comments_url)
-        .header("Authorization", &auth_header)
-        .header("User-Agent", "cynn")
-        .call()
-    {
-        if let Ok(com_val) = com_res.body_mut().read_json::<serde_json::Value>() {
-            if let Some(com_arr) = com_val["values"].as_array() {
-                for c in com_arr {
-                    let c_body = c["content"]["raw"].as_str().unwrap_or("").trim();
-                    if c_body.len() > 10 {
-                        let author = c["user"]["display_name"]
-                            .as_str()
-                            .unwrap_or("reviewer")
-                            .to_string();
-                        reviewer_highlights.push(ReviewHighlight {
-                            author,
-                            body: c_body.to_string(),
-                            review_state: Some("COMMENT".to_string()),
-                            url: None,
-                            is_technical: is_technical_rationale(c_body),
-                        });
+    if fetch_discussions {
+        // Fetch comments
+        let comments_url = format!(
+            "https://api.bitbucket.org/2.0/repositories/{owner_repo}/pullrequests/{id}/comments"
+        );
+        if let Ok(mut com_res) = ureq::get(&comments_url)
+            .header("Authorization", &auth_header)
+            .header("User-Agent", "cynn")
+            .call()
+        {
+            if let Ok(com_val) = com_res.body_mut().read_json::<serde_json::Value>() {
+                if let Some(com_arr) = com_val["values"].as_array() {
+                    for c in com_arr {
+                        let c_body = c["content"]["raw"].as_str().unwrap_or("").trim();
+                        if c_body.len() > 10 {
+                            let author = c["user"]["display_name"]
+                                .as_str()
+                                .unwrap_or("reviewer")
+                                .to_string();
+                            reviewer_highlights.push(ReviewHighlight {
+                                author,
+                                body: c_body.to_string(),
+                                review_state: Some("COMMENT".to_string()),
+                                url: None,
+                                is_technical: is_technical_rationale(c_body),
+                            });
+                        }
                     }
                 }
             }
@@ -219,6 +222,7 @@ pub fn resolve_bitbucket_pr(
     commit_subject: &str,
     commit_body: &str,
     manual_token: Option<&str>,
+    fetch_discussions: bool,
 ) -> (Option<PrDetails>, Vec<RejectedPrDecision>) {
     let owner_repo = remote_info.map(|r| r.owner_repo.as_str()).unwrap_or("");
     let mut all_rejected = Vec::new();
@@ -229,8 +233,14 @@ pub fn resolve_bitbucket_pr(
         .or_else(resolve_bitbucket_token);
     if let Some(tok) = token {
         if !owner_repo.is_empty() {
-            let (details, rejected) =
-                fetch_bitbucket_pr_api(&tok, owner_repo, commit_sha, commit_subject, commit_body);
+            let (details, rejected) = fetch_bitbucket_pr_api(
+                &tok,
+                owner_repo,
+                commit_sha,
+                commit_subject,
+                commit_body,
+                fetch_discussions,
+            );
             all_rejected.extend(rejected);
             if let Some(details) = details {
                 return (Some(details), all_rejected);
@@ -240,6 +250,19 @@ pub fn resolve_bitbucket_pr(
 
     // 2. Fallback to Bitbucket standard merge commit pattern:
     // "Merged in feature_branch (pull request #42)"
+    (
+        parse_bitbucket_trailer(remote_info, commit_subject, commit_body),
+        all_rejected,
+    )
+}
+
+/// Parse Bitbucket standard merge commit pattern from subject/body
+pub fn parse_bitbucket_trailer(
+    remote_info: Option<&RemoteInfo>,
+    commit_subject: &str,
+    commit_body: &str,
+) -> Option<PrDetails> {
+    let owner_repo = remote_info.map(|r| r.owner_repo.as_str()).unwrap_or("");
     let full_text = format!("{commit_subject}\n{commit_body}");
     for line in full_text.lines() {
         if let Some(idx) = line.find("pull request #") {
@@ -255,25 +278,21 @@ pub fn resolve_bitbucket_pr(
 
                 let linked_issues = extract_bitbucket_issues(&full_text);
 
-                return (
-                    Some(PrDetails {
-                        number,
-                        title: commit_subject.to_string(),
-                        url,
-                        author: None,
-                        body_summary: None,
-                        reviewer_highlights: Vec::new(),
-                        linked_issues,
-                        all_matched_prs: vec![number],
-                        association: None,
-                    }),
-                    all_rejected,
-                );
+                return Some(PrDetails {
+                    number,
+                    title: commit_subject.to_string(),
+                    url,
+                    author: None,
+                    body_summary: None,
+                    reviewer_highlights: Vec::new(),
+                    linked_issues,
+                    all_matched_prs: vec![number],
+                    association: None,
+                });
             }
         }
     }
-
-    (None, all_rejected)
+    None
 }
 
 fn extract_bitbucket_issues(text: &str) -> Vec<String> {

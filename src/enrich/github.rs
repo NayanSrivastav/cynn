@@ -194,6 +194,7 @@ pub fn fetch_github_pr_api(
     commit_sha: &str,
     commit_subject: &str,
     commit_body: &str,
+    fetch_discussions: bool,
 ) -> (Option<PrDetails>, Vec<RejectedPrDecision>) {
     let list_url = format!("https://api.github.com/repos/{owner_repo}/commits/{commit_sha}/pulls");
     let Ok(mut res) = ureq::get(&list_url)
@@ -282,96 +283,98 @@ pub fn fetch_github_pr_api(
 
     let mut reviewer_highlights = Vec::new();
 
-    // 1. Reviews (paginated up to 3 pages)
-    for page in 1..=3 {
-        let reviews_url = format!(
-            "https://api.github.com/repos/{owner_repo}/pulls/{number}/reviews?per_page=100&page={page}"
-        );
-        let Ok(mut rev_res) = ureq::get(&reviews_url)
-            .header("Authorization", &format!("Bearer {token}"))
-            .header("User-Agent", "cynn")
-            .header("Accept", "application/vnd.github+json")
-            .call()
-        else {
-            break;
-        };
+    if fetch_discussions {
+        // 1. Reviews (paginated up to 3 pages)
+        for page in 1..=3 {
+            let reviews_url = format!(
+                "https://api.github.com/repos/{owner_repo}/pulls/{number}/reviews?per_page=100&page={page}"
+            );
+            let Ok(mut rev_res) = ureq::get(&reviews_url)
+                .header("Authorization", &format!("Bearer {token}"))
+                .header("User-Agent", "cynn")
+                .header("Accept", "application/vnd.github+json")
+                .call()
+            else {
+                break;
+            };
 
-        let Ok(reviews_json) = rev_res.body_mut().read_json::<serde_json::Value>() else {
-            break;
-        };
-        let Some(rev_arr) = reviews_json.as_array() else {
-            break;
-        };
-        if rev_arr.is_empty() {
-            break;
-        }
-        let count = rev_arr.len();
-        for r in rev_arr {
-            let r_body = r["body"].as_str().unwrap_or("").trim();
-            if r_body.len() > 10 {
-                let author = r["user"]["login"]
-                    .as_str()
-                    .unwrap_or("reviewer")
-                    .to_string();
-                let state = r["state"].as_str().map(String::from);
-                let url = r["html_url"].as_str().map(String::from);
-                reviewer_highlights.push(ReviewHighlight {
-                    author,
-                    body: r_body.to_string(),
-                    review_state: state,
-                    url,
-                    is_technical: is_technical_rationale(r_body),
-                });
+            let Ok(reviews_json) = rev_res.body_mut().read_json::<serde_json::Value>() else {
+                break;
+            };
+            let Some(rev_arr) = reviews_json.as_array() else {
+                break;
+            };
+            if rev_arr.is_empty() {
+                break;
+            }
+            let count = rev_arr.len();
+            for r in rev_arr {
+                let r_body = r["body"].as_str().unwrap_or("").trim();
+                if r_body.len() > 10 {
+                    let author = r["user"]["login"]
+                        .as_str()
+                        .unwrap_or("reviewer")
+                        .to_string();
+                    let state = r["state"].as_str().map(String::from);
+                    let url = r["html_url"].as_str().map(String::from);
+                    reviewer_highlights.push(ReviewHighlight {
+                        author,
+                        body: r_body.to_string(),
+                        review_state: state,
+                        url,
+                        is_technical: is_technical_rationale(r_body),
+                    });
+                }
+            }
+            if count < 100 {
+                break;
             }
         }
-        if count < 100 {
-            break;
-        }
-    }
 
-    // 2. Comments (paginated up to 3 pages)
-    for page in 1..=3 {
-        let comments_url = format!(
-            "https://api.github.com/repos/{owner_repo}/issues/{number}/comments?per_page=100&page={page}"
-        );
-        let Ok(mut com_res) = ureq::get(&comments_url)
-            .header("Authorization", &format!("Bearer {token}"))
-            .header("User-Agent", "cynn")
-            .header("Accept", "application/vnd.github+json")
-            .call()
-        else {
-            break;
-        };
+        // 2. Comments (paginated up to 3 pages)
+        for page in 1..=3 {
+            let comments_url = format!(
+                "https://api.github.com/repos/{owner_repo}/issues/{number}/comments?per_page=100&page={page}"
+            );
+            let Ok(mut com_res) = ureq::get(&comments_url)
+                .header("Authorization", &format!("Bearer {token}"))
+                .header("User-Agent", "cynn")
+                .header("Accept", "application/vnd.github+json")
+                .call()
+            else {
+                break;
+            };
 
-        let Ok(comments_json) = com_res.body_mut().read_json::<serde_json::Value>() else {
-            break;
-        };
-        let Some(com_arr) = comments_json.as_array() else {
-            break;
-        };
-        if com_arr.is_empty() {
-            break;
-        }
-        let count = com_arr.len();
-        for c in com_arr {
-            let c_body = c["body"].as_str().unwrap_or("").trim();
-            if c_body.len() > 10 {
-                let author = c["user"]["login"]
-                    .as_str()
-                    .unwrap_or("collaborator")
-                    .to_string();
-                let url = c["html_url"].as_str().map(String::from);
-                reviewer_highlights.push(ReviewHighlight {
-                    author,
-                    body: c_body.to_string(),
-                    review_state: Some("COMMENT".to_string()),
-                    url,
-                    is_technical: is_technical_rationale(c_body),
-                });
+            let Ok(comments_json) = com_res.body_mut().read_json::<serde_json::Value>() else {
+                break;
+            };
+            let Some(com_arr) = comments_json.as_array() else {
+                break;
+            };
+            if com_arr.is_empty() {
+                break;
             }
-        }
-        if count < 100 {
-            break;
+            let count = com_arr.len();
+            for c in com_arr {
+                let c_body = c["body"].as_str().unwrap_or("").trim();
+                if c_body.len() > 10 {
+                    let author = c["user"]["login"]
+                        .as_str()
+                        .unwrap_or("collaborator")
+                        .to_string();
+                    let url = c["html_url"].as_str().map(String::from);
+                    reviewer_highlights.push(ReviewHighlight {
+                        author,
+                        body: c_body.to_string(),
+                        review_state: Some("COMMENT".to_string()),
+                        url,
+                        is_technical: is_technical_rationale(c_body),
+                    });
+                }
+            }
+            if count < 100 {
+                break;
+            }
         }
     }
 
@@ -400,14 +403,21 @@ pub fn resolve_pr_for_commit(
     commit_subject: &str,
     commit_body: &str,
     manual_token: Option<&str>,
+    fetch_discussions: bool,
 ) -> (Option<PrDetails>, Vec<RejectedPrDecision>) {
     let mut all_rejected = Vec::new();
 
     // 1. Try Direct API with Token if owner_repo is identified
     let token = manual_token.map(String::from).or_else(resolve_github_token);
     if let (Some(tok), Some(repo)) = (&token, remote_repo) {
-        let (details, rejected) =
-            fetch_github_pr_api(tok, repo, commit_sha, commit_subject, commit_body);
+        let (details, rejected) = fetch_github_pr_api(
+            tok,
+            repo,
+            commit_sha,
+            commit_subject,
+            commit_body,
+            fetch_discussions,
+        );
         all_rejected.extend(rejected);
         if let Some(details) = details {
             return (Some(details), all_rejected);
