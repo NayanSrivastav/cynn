@@ -237,6 +237,14 @@ pub fn run_audit(
 
     let mut items = items_mutex.into_inner().unwrap_or_default();
 
+    if items.is_empty() && !files.is_empty() {
+        return Err(format!(
+            "Failed to audit {} file(s) under '{}': git analysis could not produce results (ensure target contains valid source files with git history)",
+            files.len(),
+            target_path.display()
+        ));
+    }
+
     // Sort items by risk severity descending, then file path ascending for stable, deterministic output
     items.sort_by(|a, b| {
         b.risk_tier
@@ -282,15 +290,22 @@ pub fn run_audit(
 
 /// Recursively collect candidate source code files to audit
 fn collect_audit_files(repo: &GitRepo, target: &Path) -> Result<Vec<PathBuf>, String> {
+    let canonical_root = repo
+        .root
+        .canonicalize()
+        .unwrap_or_else(|_| repo.root.clone());
     let abs_target = if target.is_absolute() {
-        target.to_path_buf()
+        target
+            .canonicalize()
+            .unwrap_or_else(|_| target.to_path_buf())
     } else {
-        repo.root.join(target)
+        canonical_root.join(target)
     };
 
     if abs_target.is_file() {
         let rel = abs_target
-            .strip_prefix(&repo.root)
+            .strip_prefix(&canonical_root)
+            .or_else(|_| abs_target.strip_prefix(&repo.root))
             .map_err(|e| e.to_string())?
             .to_path_buf();
         return Ok(vec![rel]);
@@ -301,13 +316,13 @@ fn collect_audit_files(repo: &GitRepo, target: &Path) -> Result<Vec<PathBuf>, St
     }
 
     let mut out = Vec::new();
-    walk_dir_recursive(&abs_target, &repo.root, &mut out, 0);
+    walk_dir_recursive(&abs_target, &canonical_root, &mut out, 0);
     out.sort();
     Ok(out)
 }
 
 fn walk_dir_recursive(dir: &Path, root: &Path, out: &mut Vec<PathBuf>, depth: usize) {
-    if depth > 8 || out.len() >= 100 {
+    if depth > 32 || out.len() >= 2000 {
         return;
     }
 
@@ -333,8 +348,19 @@ fn walk_dir_recursive(dir: &Path, root: &Path, out: &mut Vec<PathBuf>, depth: us
         if path.is_dir() {
             walk_dir_recursive(&path, root, out, depth + 1);
         } else if path.is_file() && is_source_code_file(&path) {
-            if let Ok(rel) = path.strip_prefix(root) {
-                out.push(rel.to_path_buf());
+            let rel: Option<PathBuf> =
+                path.strip_prefix(root)
+                    .map(Path::to_path_buf)
+                    .ok()
+                    .or_else(|| {
+                        if let (Ok(cp), Ok(cr)) = (path.canonicalize(), root.canonicalize()) {
+                            cp.strip_prefix(&cr).map(Path::to_path_buf).ok()
+                        } else {
+                            None
+                        }
+                    });
+            if let Some(r) = rel {
+                out.push(r);
             }
         }
     }
@@ -355,21 +381,61 @@ fn is_source_code_file(path: &Path) -> bool {
             | "py"
             | "go"
             | "java"
+            | "groovy"
+            | "gvy"
+            | "gy"
+            | "gsh"
             | "c"
             | "cpp"
+            | "cc"
+            | "cxx"
             | "h"
             | "hpp"
+            | "hh"
+            | "hxx"
             | "cs"
             | "rb"
             | "php"
             | "swift"
             | "kt"
+            | "kts"
             | "scala"
+            | "dart"
+            | "lua"
+            | "zig"
+            | "m"
+            | "mm"
+            | "ex"
+            | "exs"
+            | "erl"
+            | "hrl"
+            | "clj"
+            | "cljs"
+            | "cljc"
+            | "fs"
+            | "fsi"
+            | "fsx"
+            | "ml"
+            | "mli"
+            | "hs"
+            | "lhs"
             | "sh"
             | "bash"
+            | "zsh"
+            | "sql"
+            | "r"
+            | "pl"
+            | "pm"
+            | "proto"
+            | "graphql"
+            | "gql"
+            | "sol"
+            | "vue"
+            | "svelte"
             | "yaml"
             | "yml"
             | "toml"
+            | "json"
     )
 }
 

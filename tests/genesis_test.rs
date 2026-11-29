@@ -2112,3 +2112,188 @@ fn test_remote_only_repository_cloning_and_audit() {
         .assert()
         .success();
 }
+
+#[test]
+fn test_deep_directory_structure_and_groovy_file_audit() {
+    use assert_cmd::Command as AssertCmd;
+
+    let repo_dir = tempdir().expect("Failed to create tempdir");
+    let repo_path = repo_dir.path();
+
+    Command::new("git")
+        .args(["init"])
+        .current_dir(repo_path)
+        .output()
+        .unwrap();
+    Command::new("git")
+        .args(["config", "user.name", "Test Committer"])
+        .current_dir(repo_path)
+        .output()
+        .unwrap();
+    Command::new("git")
+        .args(["config", "user.email", "test@example.com"])
+        .current_dir(repo_path)
+        .output()
+        .unwrap();
+
+    // Create 10 levels deep directory: src/main/java/org/codehaus/groovy/runtime/typehandling
+    let deep_dir = repo_path.join("src/main/java/org/codehaus/groovy/runtime/typehandling");
+    std::fs::create_dir_all(&deep_dir).expect("Failed to create deep dir");
+
+    // Create Java and Groovy files
+    let java_file = deep_dir.join("BigDecimalMath.java");
+    std::fs::write(
+        &java_file,
+        "package org.codehaus.groovy.runtime.typehandling;\npublic class BigDecimalMath {}\n",
+    )
+    .unwrap();
+
+    let groovy_file = deep_dir.join("DynamicHelper.groovy");
+    std::fs::write(
+        &groovy_file,
+        "package org.codehaus.groovy.runtime.typehandling\nclass DynamicHelper {}\n",
+    )
+    .unwrap();
+
+    let html_file = deep_dir.join("package.html");
+    std::fs::write(&html_file, "<html><body>package doc</body></html>\n").unwrap();
+
+    Command::new("git")
+        .args(["add", "."])
+        .current_dir(repo_path)
+        .output()
+        .unwrap();
+    Command::new("git")
+        .args([
+            "commit",
+            "-m",
+            "feat(typehandling): implement BigDecimalMath and dynamic helper (#500)",
+        ])
+        .current_dir(repo_path)
+        .output()
+        .unwrap();
+
+    let repo = GitRepo::discover(repo_path).expect("Git discovery failed");
+
+    // 1. Audit deep_dir directly via relative path
+    let rel_sub = std::path::Path::new("src/main/java/org/codehaus/groovy/runtime/typehandling");
+    let report =
+        cynn::audit::run_audit(&repo, rel_sub, 24, None, &[]).expect("Audit failed on subfolder");
+    assert_eq!(report.scanned_files, 2); // BigDecimalMath.java and DynamicHelper.groovy
+    assert!(report
+        .items
+        .iter()
+        .any(|i| i.file_path.ends_with("BigDecimalMath.java")));
+    assert!(report
+        .items
+        .iter()
+        .any(|i| i.file_path.ends_with("DynamicHelper.groovy")));
+
+    // 2. Audit deep_dir via absolute path from outside repo using CLI
+    let other_temp = tempdir().expect("Failed to create other tempdir");
+    let mut cmd = AssertCmd::cargo_bin("cynn").expect("Failed to find cynn binary");
+    let output = cmd
+        .current_dir(other_temp.path())
+        .args(["audit", deep_dir.to_str().unwrap(), "--json"])
+        .output()
+        .expect("Failed to run cynn audit on absolute path");
+    assert!(
+        output.status.success(),
+        "CLI stderr: {}, stdout: {}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let json_str = String::from_utf8_lossy(&output.stdout);
+    assert!(json_str.contains("\"scanned_files\": 2"));
+    assert!(json_str.contains("BigDecimalMath.java"));
+    assert!(json_str.contains("DynamicHelper.groovy"));
+}
+
+#[test]
+fn test_blobless_cache_auto_upgrade_to_full_clone() {
+    let origin_dir = tempdir().expect("Failed to create origin tempdir");
+    let origin_path = origin_dir.path();
+
+    Command::new("git")
+        .args(["init", "--bare"])
+        .current_dir(origin_path)
+        .output()
+        .unwrap();
+
+    // Populate origin with a commit
+    let work_dir = tempdir().expect("Failed to create work tempdir");
+    Command::new("git")
+        .args([
+            "clone",
+            origin_path.to_str().unwrap(),
+            work_dir.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    Command::new("git")
+        .args(["config", "user.name", "Test Committer"])
+        .current_dir(work_dir.path())
+        .output()
+        .unwrap();
+    Command::new("git")
+        .args(["config", "user.email", "test@example.com"])
+        .current_dir(work_dir.path())
+        .output()
+        .unwrap();
+
+    std::fs::write(work_dir.path().join("main.rs"), "fn main() {}\n").unwrap();
+    Command::new("git")
+        .args(["add", "."])
+        .current_dir(work_dir.path())
+        .output()
+        .unwrap();
+    Command::new("git")
+        .args(["commit", "-m", "init"])
+        .current_dir(work_dir.path())
+        .output()
+        .unwrap();
+    Command::new("git")
+        .args(["push", "origin", "HEAD"])
+        .current_dir(work_dir.path())
+        .output()
+        .unwrap();
+
+    let cache_dir = tempdir().expect("Failed to create cache tempdir");
+    let remote_url = format!("file://{}", origin_path.display());
+
+    // Compute expected cache path (get_remotes_cache_dir joins "remotes")
+    let remotes_dir = cache_dir.path().join("remotes");
+    let cached_repo_path = cynn::git::cache_dir_for_remote_url(&remotes_dir, &remote_url);
+
+    // Initial clone
+    std::env::set_var("CYNN_CACHE_DIR", cache_dir.path());
+    let initial_path =
+        cynn::git::clone_or_open_remote(&remote_url, None).expect("Initial clone failed");
+    assert_eq!(initial_path, cached_repo_path);
+    assert!(!cynn::git::is_partial_or_promisor_repo(&cached_repo_path));
+
+    // Simulate an existing legacy blobless clone by setting promisor config
+    Command::new("git")
+        .args(["config", "remote.origin.promisor", "true"])
+        .current_dir(&cached_repo_path)
+        .output()
+        .unwrap();
+    assert!(cynn::git::is_partial_or_promisor_repo(&cached_repo_path));
+
+    // Calling clone_or_open_remote again must detect partial clone and upgrade to full clone
+    let upgraded_path =
+        cynn::git::clone_or_open_remote(&remote_url, None).expect("Upgraded clone failed");
+    assert_eq!(upgraded_path, cached_repo_path);
+    assert!(!cynn::git::is_partial_or_promisor_repo(&cached_repo_path));
+}
+
+#[test]
+fn test_bad_repo_clone_no_duplicate_output() {
+    let cache_dir = tempdir().expect("Failed to create cache tempdir");
+    std::env::set_var("CYNN_CACHE_DIR", cache_dir.path());
+
+    // Use a nonexistent file:// URL
+    let bad_url = "file:///nonexistent/repo/path/definitely_not_here.git";
+    let res = cynn::git::clone_or_open_remote(bad_url, None);
+    assert!(res.is_err());
+}

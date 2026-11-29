@@ -327,6 +327,7 @@ fn execute_cynn_lineage(id: Option<Value>, arguments: &Value) -> JsonRpcResponse
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn execute_cynn_audit(id: Option<Value>, arguments: &Value) -> JsonRpcResponse {
     let path_str = arguments
         .get("path")
@@ -359,7 +360,7 @@ fn execute_cynn_audit(id: Option<Value>, arguments: &Value) -> JsonRpcResponse {
         })
         .unwrap_or_default();
 
-    let (repo_str, audit_rel_path, git_ref) = if let Some(ref r) = repo_arg {
+    let (repo_str, mut audit_rel_path, git_ref) = if let Some(ref r) = repo_arg {
         if crate::git::is_remote_repo_url(r) {
             (r.clone(), PathBuf::from(path_str), None)
         } else if crate::git::is_remote_repo_url(path_str) {
@@ -384,7 +385,13 @@ fn execute_cynn_audit(id: Option<Value>, arguments: &Value) -> JsonRpcResponse {
         };
         (r_url, r_path, r_ref)
     } else {
-        (".".to_string(), PathBuf::from(path_str), None)
+        let local_p = Path::new(path_str);
+        let repo_path = if local_p.exists() {
+            local_p.to_string_lossy().to_string()
+        } else {
+            ".".to_string()
+        };
+        (repo_path, PathBuf::from(path_str), None)
     };
 
     let repo = match GitRepo::discover_or_clone(Path::new(&repo_str), git_ref.as_deref()) {
@@ -393,6 +400,12 @@ fn execute_cynn_audit(id: Option<Value>, arguments: &Value) -> JsonRpcResponse {
             return make_tool_error(id, format!("Git discovery failed: {e}"));
         }
     };
+
+    if audit_rel_path.is_absolute() {
+        if let Ok(rel) = audit_rel_path.strip_prefix(&repo.root) {
+            audit_rel_path = rel.to_path_buf();
+        }
+    }
 
     let report = match run_audit(
         &repo,

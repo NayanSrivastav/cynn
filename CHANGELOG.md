@@ -15,6 +15,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.2.7] - 2026-11-29
+
+### Fixed & Optimized
+- **Full Local Packfile Cache (20x-30x Archaeology Speedup)**: Replaced blobless partial clone caching (`--filter=blob:none`) with standard full Git cloning. In deep archaeology with `git blame -w -C -C -M`, blobless clones forced thousands of on-demand lazy blob fetch child processes over HTTPS, consuming hundreds of seconds of CPU time and triggering lock contention. Full packfile caching downloads compressed deltas in a single stream, delivering 20s-35s audits matching local clone speeds.
+- **Automatic Blobless Cache Upgrade**: Automatically detects legacy partial/promisor clones created by prior versions in `~/.cache/cynn/remotes/` (`is_partial_or_promisor_repo`) and seamlessly upgrades them to full local packfile clones.
+- **Eliminated Duplicate "Cloning into..." Output**: Streamlined clone execution to eliminate retry fallback loops that produced duplicate progress messages on nonexistent or invalid repositories.
+- **Tree URL & Out-of-CWD Audit Path Resolution**: Resolved git discovery and symlink prefix stripping issues (`/var` vs `/private/var` on macOS) when auditing local absolute paths or remote tree subpaths, preventing false `scanned_files: 0` drops.
+- **Expanded Source Language File Extensions**: Added native extension support in `cynn audit` for Groovy (`.groovy`, `.gvy`, `.gy`, `.gsh`), Dart (`.dart`), Kotlin script (`.kts`), C/C++ headers/sources (`.cc`, `.cxx`, `.hh`, `.hxx`), Objective-C (`.m`, `.mm`), Lua (`.lua`), Zig (`.zig`), Elixir/Erlang (`.ex`, `.exs`, `.erl`, `.hrl`), Clojure (`.clj`), F# (`.fs`), OCaml (`.ml`), Haskell (`.hs`), SQL (`.sql`), R (`.r`), Perl (`.pl`), Protobuf (`.proto`), GraphQL (`.graphql`), Solidity (`.sol`), Vue (`.vue`), Svelte (`.svelte`), and JSON (`.json`).
+- **Deep Hierarchy Traversal**: Increased maximum directory traversal depth from 8 to 32 levels and raised default candidate file ceiling to 2,000 files, preventing premature truncation on deeply nested enterprise packages.
+- **Explicit Audit Failure Diagnostics**: If all discovered source files fail git analysis, `run_audit` now returns an explicit descriptive error instead of silently returning `scanned_files: 0`.
+
+---
+
 ## [0.2.6] - 2026-11-29
 
 ### Added

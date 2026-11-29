@@ -127,7 +127,7 @@ pub fn run_cli() -> anyhow::Result<()> {
         let path_str = path.to_string_lossy();
         let repo_arg_str = args.repo.as_ref().map(|p| p.to_string_lossy().to_string());
 
-        let (repo_str, audit_rel_path, git_ref) = if let Some(ref r) = repo_arg_str {
+        let (repo_str, mut audit_rel_path, git_ref) = if let Some(ref r) = repo_arg_str {
             if crate::git::is_remote_repo_url(r) {
                 (r.clone(), path, None)
             } else if crate::git::is_remote_repo_url(&path_str) {
@@ -156,11 +156,22 @@ pub fn run_cli() -> anyhow::Result<()> {
             };
             (r_url, r_path, r_ref)
         } else {
-            (".".to_string(), path, None)
+            let repo_path = if path.exists() {
+                path.clone()
+            } else {
+                std::path::PathBuf::from(".")
+            };
+            (repo_path.to_string_lossy().to_string(), path, None)
         };
 
         let repo = GitRepo::discover_or_clone(Path::new(&repo_str), git_ref.as_deref())
             .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        if audit_rel_path.is_absolute() {
+            if let Ok(rel) = audit_rel_path.strip_prefix(&repo.root) {
+                audit_rel_path = rel.to_path_buf();
+            }
+        }
         let report = run_audit(
             &repo,
             &audit_rel_path,

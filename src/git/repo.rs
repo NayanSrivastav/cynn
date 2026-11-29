@@ -167,16 +167,52 @@ pub fn is_valid_git_repo(path: &Path) -> bool {
         })
 }
 
+/// Check if a Git repository was cloned with partial/blobless settings
+pub fn is_partial_or_promisor_repo(repo_dir: &Path) -> bool {
+    Command::new("git")
+        .args(["config", "--bool", "remote.origin.promisor"])
+        .current_dir(repo_dir)
+        .output()
+        .is_ok_and(|out| {
+            out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true"
+        })
+}
+
 /// Check out a branch, tag, or commit in the repository directory
 fn checkout_ref(repo_dir: &Path, git_ref: &str) {
     let trimmed = git_ref.trim();
     if trimmed.is_empty() {
         return;
     }
-    let _ = Command::new("git")
+
+    // Check if HEAD is already pointing to the requested ref
+    let current_head = Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(repo_dir)
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+
+    if let Some(ref head) = current_head {
+        if head == trimmed {
+            return;
+        }
+    }
+
+    let status = Command::new("git")
         .args(["checkout", trimmed])
         .current_dir(repo_dir)
-        .output();
+        .status();
+
+    if let Ok(s) = status {
+        if !s.success() {
+            // Attempt tracking checkout for remote branch
+            let _ = Command::new("git")
+                .args(["checkout", "-B", trimmed, &format!("origin/{trimmed}")])
+                .current_dir(repo_dir)
+                .status();
+        }
+    }
 }
 
 /// Clone a remote repository into cache or open it if already cached
@@ -185,10 +221,18 @@ pub fn clone_or_open_remote(url: &str, git_ref: Option<&str>) -> Result<PathBuf,
     let dest_dir = cache_dir_for_remote_url(&cache_dir, url);
 
     if is_valid_git_repo(&dest_dir) {
-        if let Some(r) = git_ref {
-            checkout_ref(&dest_dir, r);
+        // If the cached repo is an old blobless/partial clone, remove it so it can be cloned fully
+        if is_partial_or_promisor_repo(&dest_dir) {
+            if !crate::enrich::provider::is_non_interactive() {
+                eprintln!("Cached repository is a partial/blobless clone; upgrading to a full clone for archaeology...");
+            }
+            let _ = std::fs::remove_dir_all(&dest_dir);
+        } else {
+            if let Some(r) = git_ref {
+                checkout_ref(&dest_dir, r);
+            }
+            return Ok(dest_dir);
         }
-        return Ok(dest_dir);
     }
 
     if dest_dir.exists() {
@@ -206,33 +250,26 @@ pub fn clone_or_open_remote(url: &str, git_ref: Option<&str>) -> Result<PathBuf,
         eprintln!("Cloning remote repository '{url}' into cache...");
     }
 
-    // Attempt fast blobless clone first (--filter=blob:none)
-    let filter_status = Command::new("git")
-        .args(["clone", "--filter=blob:none", url])
+    // Direct standard full clone to store all blobs locally in packfiles for local-speed archaeology
+    let clone_status = Command::new("git")
+        .args(["clone", url])
         .arg(&dest_dir)
         .status();
 
-    let cloned = match filter_status {
-        Ok(s) if s.success() && is_valid_git_repo(&dest_dir) => true,
-        _ => {
+    match clone_status {
+        Ok(s) if s.success() && is_valid_git_repo(&dest_dir) => {}
+        Ok(s) => {
             if dest_dir.exists() {
                 let _ = std::fs::remove_dir_all(&dest_dir);
             }
-            // Fall back to standard full clone
-            let fallback_status = Command::new("git")
-                .args(["clone", url])
-                .arg(&dest_dir)
-                .status();
-            match fallback_status {
-                Ok(s) if s.success() && is_valid_git_repo(&dest_dir) => true,
-                Ok(s) => return Err(format!("git clone failed with exit status {s}")),
-                Err(e) => return Err(format!("Failed to execute git clone: {e}")),
-            }
+            return Err(format!("git clone failed with exit status {s}"));
         }
-    };
-
-    if !cloned {
-        return Err(format!("Failed to clone remote repository '{url}'"));
+        Err(e) => {
+            if dest_dir.exists() {
+                let _ = std::fs::remove_dir_all(&dest_dir);
+            }
+            return Err(format!("Failed to execute git clone: {e}"));
+        }
     }
 
     if let Some(r) = git_ref {

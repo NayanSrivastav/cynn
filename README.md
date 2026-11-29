@@ -245,7 +245,7 @@ When querying a multi-line range, different lines frequently originate from diff
 ```
 
 ### 3. Remote-Only Repository Archaeology
-Analyze repositories you haven't cloned locally. Pass a GitHub/GitLab blob URL (`https://github.com/owner/repo/blob/main/file.rs#L42`), a remote repo with `--repo <url>`, or audit a remote repo with `cynn audit <url>`. `cynn` automatically provisions a high-speed, blobless cache in `~/.cache/cynn/remotes/` and executes archaeology seamlessly.
+Analyze repositories you haven't cloned locally. Pass a GitHub/GitLab blob URL (`https://github.com/owner/repo/blob/main/file.rs#L42`), a remote repo with `--repo <url>`, or audit a remote repo with `cynn audit <url>`. `cynn` automatically provisions a high-speed, fully packed local cache in `~/.cache/cynn/remotes/` and executes archaeology seamlessly at local memory-mapped speeds.
 
 ### 4. Interactive Runtime Authentication Setup Wizard
 When neither CLI credentials (`gh`, `glab`) nor environment variables are found in an interactive terminal, `cynn` presents a helpful setup wizard:
@@ -262,7 +262,7 @@ Code commits record *what* changed; code review platforms record *why*. `cynn` i
 * **Bitbucket (`bitbucket.org` & Data Center)**: Resolves Bitbucket Pull Requests and approvals via native merge commit trailers (`Merged in branch (pull request #123)`).
 * **Generic / Air-Gapped Git**: Operates 100% offline without network calls or API credentials by parsing universal commit trailers (`#123`, `!123`, `PR-123`).
 
-### 4. Zero-Hallucination Confidence Engine
+### 6. Zero-Hallucination Confidence Engine
 For AI agents and human auditors, distinguishing hard verified historical evidence from heuristic inference is critical. `cynn` deterministically classifies confidence into a four-tier verification hierarchy:
 
 | Tier | Deterministic Criteria | Typical Evidence |
